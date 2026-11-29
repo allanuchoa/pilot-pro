@@ -65,7 +65,11 @@
       }
 
       var script = document.createElement('script');
-      script.src = baseUrl.replace(/\/?$/, '/') + 'assets/js/workbench-bridge.js';
+      var isLocalMock = /^(localhost|127\.0\.0\.1)$/.test(location.hostname) &&
+        new URLSearchParams(location.search).has('mock-bridge');
+      script.src = isLocalMock
+        ? './dev/mock-bridge.js'
+        : baseUrl.replace(/\/?$/, '/') + 'assets/js/workbench-bridge.js';
       script.defer = true;
       script.onerror = function () {
         showBootError(
@@ -141,14 +145,14 @@
               type="button"
               id="btn-import-area"
               class="toolbar-btn"
-              title="Importar arquivo KML ou GeoJSON"
+              title="Importar arquivo KML, KMZ ou GeoJSON"
             >
               Importar KML/GeoJSON
             </button>
             <input
               type="file"
               id="input-import-file"
-              accept=".kml,.geojson,.json,application/vnd.google-earth.kml+xml,application/geo+json"
+              accept=".kml,.kmz,.geojson,.json,application/vnd.google-earth.kml+xml,application/vnd.google-earth.kmz,application/geo+json"
               hidden
             >
             <button
@@ -213,7 +217,7 @@
               Coordenadas
             </button>
             <div id="coords-popover" class="floating-popover coords-popover" hidden>
-              <div class="popover-title">Ir para Coordenadas (WGS84)</div>
+              <div class="popover-title">Coordenadas (Geografica / UTM SIRGAS 2000)</div>
               <div class="coords-fields">
                 <label class="field-compact">
                   <span>Latitude</span>
@@ -238,8 +242,32 @@
                   >
                 </label>
               </div>
-              <p class="coords-hint">Cole "lat, lon" direto do Google Earth (Ctrl+V).</p>
+              <div class="utm-convert-row">
+                <button type="button" id="btn-geo-to-utm" class="btn btn-secondary btn-xs" title="Converter geografica para UTM">&darr; Geo &rarr; UTM</button>
+                <button type="button" id="btn-utm-to-geo" class="btn btn-secondary btn-xs" title="Converter UTM para geografica">&uarr; UTM &rarr; Geo</button>
+              </div>
+              <div class="coords-fields coords-fields-utm">
+                <label class="field-compact">
+                  <span>UTM X (E)</span>
+                  <input type="text" inputmode="decimal" id="input-utm-x" class="text-input mono" placeholder="569074.04">
+                </label>
+                <label class="field-compact">
+                  <span>UTM Y (N)</span>
+                  <input type="text" inputmode="decimal" id="input-utm-y" class="text-input mono" placeholder="9561734.76">
+                </label>
+                <label class="field-compact">
+                  <span>Zona</span>
+                  <input type="text" id="input-utm-zone" class="text-input mono" placeholder="24S" maxlength="3">
+                </label>
+              </div>
+              <p class="coords-hint">Cole "lat, lon" do Google Earth ou "24S 569074 9561734" (Ctrl+V).</p>
+              <div class="popover-subtitle">Waypoints da missao em UTM</div>
+              <div class="utm-convert-row">
+                <button type="button" id="btn-popover-copy-utm" class="btn btn-secondary btn-xs">Copiar UTM</button>
+                <button type="button" id="btn-popover-utm-txt" class="btn btn-secondary btn-xs">Baixar TXT</button>
+              </div>
               <div class="popover-actions">
+                <button type="button" id="btn-goto-clear" class="btn btn-ghost btn-sm">Limpar</button>
                 <button type="button" id="btn-goto-cancel" class="btn btn-ghost btn-sm">Cancelar</button>
                 <button type="button" id="btn-goto-submit" class="btn btn-primary btn-sm">Ir</button>
               </div>
@@ -502,6 +530,21 @@
               <input type="range" id="range-max-speed" class="range-input" min="1" max="15" step="0.5" value="9.0">
             </div>
 
+            <div class="field-slider">
+              <div class="field-label-row">
+                <label for="input-shutter">Obturador (1/x s)</label>
+                <input type="number" id="input-shutter" class="num-input mono" min="60" max="8000" step="10" value="500">
+              </div>
+            </div>
+
+            <div class="toggle-row">
+              <label for="toggle-limit-blur" class="toggle-label">
+                <span>Limitar ao Anti-Blur</span>
+                <small>Trava a velocidade no maximo sem arrasto (0.7 px)</small>
+              </label>
+              <input type="checkbox" id="toggle-limit-blur" class="switch-input">
+            </div>
+
             <div class="field">
               <div class="field-label-row">
                 <span>Intervalo entre Disparos</span>
@@ -532,6 +575,14 @@
               <div class="readout-cell">
                 <span class="readout-label">Vel. / Sobr. Ef.</span>
                 <strong id="readout-speed">--</strong>
+              </div>
+              <div class="readout-cell">
+                <span class="readout-label">Vel. s/ Blur</span>
+                <strong id="readout-blur-speed">--</strong>
+              </div>
+              <div class="readout-cell">
+                <span class="readout-label">Armazenamento</span>
+                <strong id="readout-storage">--</strong>
               </div>
             </div>
           </section>
@@ -715,6 +766,14 @@
         <div class="field">
           <span class="field-label">Partes geradas</span>
           <div id="export-parts-list" class="export-parts-list"></div>
+        </div>
+
+        <div class="field">
+          <span class="field-label">Coordenadas UTM (SIRGAS 2000)</span>
+          <div class="utm-convert-row">
+            <button type="button" id="btn-export-utm-txt" class="btn btn-secondary btn-sm">Baixar TXT UTM</button>
+            <button type="button" id="btn-copy-utm" class="btn btn-secondary btn-sm">Copiar UTM</button>
+          </div>
         </div>
 
         <label class="export-save-option" for="export-save-mission-checkbox">

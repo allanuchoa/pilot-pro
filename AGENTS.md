@@ -97,6 +97,9 @@ Dados: altitude acima do solo `H` (m), largura do sensor `S_w` (mm), altura do s
   * No modo automatico com limite `v_max` (padrao `9.0 m/s`), selecionar o menor `dt` em `{2, 3, 4, 5}` tal que `v(dt) <= v_max`.
   * Se nenhum `dt` satisfizer `v(dt) <= v_max`, selecionar `dt = 5`, travar `v = v_max` e calcular a sobreposicao frontal efetiva `O_f_eff = 1 - (v * dt) / H_g`.
   * Se o usuario travar `dt` manualmente, calcular `v = min(d_photo / dt, v_max_drone)` e exibir `O_f_eff` quando houver limitacao de velocidade.
+* **Velocidade maxima sem motion blur** (obturador `1/x` s, padrao `x = 500`, tolerancia `0.7 px`):
+  * `v_blur = 0.7 * (GSD_cm / 100) * x`
+  * Alerta `warning` (`MOTION_BLUR`) quando `v > v_blur`. Com `limitToBlurFree` ativo, `v_max = min(v_max, v_blur)` antes da selecao de `dt`.
 * **Alerta de rolling shutter (arrasto)**:
   * Disparar alerta `warning` quando `!drone.has_mechanical_shutter` e (`v > drone.max_safe_speed_ms` ou `H < 80`).
 
@@ -114,7 +117,8 @@ Para tiles PNG do conjunto AWS Elevation Tiles (`https://s3.amazonaws.com/elevat
 
 ### 5.3 Straighten Flight Path e Multi-Bateria (`js/geometry.js`, `js/battery-splitter.js`)
 * Para evitar trajetorias curvas elipticas no DJI Fly, cada linha de mapeamento deve usar transicao controlada (modo `toPointAndStopWithDiscontinuityCurvature` ou waypoints auxiliares de alinhamento posicionados a uma curta distancia das extremidades da linha).
-* Tempo total estimado de cada parte de bateria considera: subida ate altitude inicial + deslocamento do ponto de decolagem ate o primeiro waypoint da parte + percurso de todos os segmentos da parte + tempo de parada/curva por vertice (~2.5s) + retorno do ultimo waypoint ao ponto de decolagem + descida.
+* Tempo total estimado de cada parte de bateria considera: subida ate altitude inicial + deslocamento do ponto de decolagem ate o primeiro waypoint da parte + percurso de todos os segmentos da parte + retorno do ultimo waypoint ao ponto de decolagem + descida.
+* Cada segmento usa perfil trapezoidal de velocidade com `a = 4.0 m/s^2` (`segmentTimeS`): `t = d / v + v / a` quando `d > v^2 / a`, senao `t = 2 * sqrt(d / a)` (perfil triangular). A aceleracao/frenagem nos vertices ja esta no perfil; `turnStopTimeS` (padrao 0) soma apenas pairar extra.
 * Fatiamento automatico respeita simultaneamente:
   * `tempo_parte <= drone.max_flight_time_min * (1 - reserve_ratio)` (reserva padrao de 20%).
   * `waypoints_parte <= max_waypoints_per_kmz` (padrao 99 waypoints por arquivo).

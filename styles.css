@@ -322,6 +322,24 @@ body {
   min-width: 0;
 }
 
+.coords-fields-utm {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 56px;
+}
+
+.popover-subtitle {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--color-hairline);
+  font-size: 12px;
+  color: var(--color-text-muted);
+}
+
+.utm-convert-row {
+  display: flex;
+  gap: 8px;
+  margin: 8px 0;
+}
+
 .coords-fields input {
   min-width: 0;
   width: 100%;

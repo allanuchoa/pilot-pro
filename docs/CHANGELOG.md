@@ -2,6 +2,22 @@
 
 Todas as mudancas relevantes do projeto Pilot Pro sao registradas neste arquivo.
 
+## [1.1.0] - 2026-11-29
+
+### Adicionado
+* Velocidade maxima sem motion blur (`blurFreeSpeedMs`, tolerancia 0.7 px) em `js/photogrammetry.js`, com campo de obturador `1/x` s, alerta `MOTION_BLUR` e opcao "Limitar ao Anti-Blur" que trava a velocidade nesse limite.
+* Conversor Geografica <-> UTM SIRGAS 2000 em `js/utm.js` (porte do conversor Python, sem dependencias), integrado ao popover de coordenadas com campos UTM X/Y/Zona, colagem de texto `24S 569074 9561734` e botao Limpar.
+* Exportacao `TXT UTM` (`Ponto,X,Y,H_rel`, zona e EPSG no cabecalho) e copia das coordenadas UTM para a area de transferencia, disponiveis no popover Coordenadas da barra superior e no modal de exportacao.
+* Importacao de area em `.kmz` (le o `.kml` interno via JSZip).
+* Aeronaves DJI Mini 5 Pro (12/50 MP) e Air 3S 50 MP no catalogo nativo; Mini 4 Pro segue como padrao.
+* Estimativa de armazenamento das fotos no painel de fotogrametria e dica de primeiro uso para escolha da aeronave.
+* Modo de teste de interface local (`dev/mock-bridge.js`), ativo apenas em `localhost`/`127.0.0.1` com `?mock-bridge` na URL; sem o parametro, o redirecionamento ao portal continua igual.
+
+### Modificado
+* Satelite Esri com zoom ate 21: tiles pedidos com `blankTile=false` e, onde a Esri nao tem o nivel (404), a camada desenha o recorte ampliado do maior zoom disponivel em vez da imagem "Map data not yet available". Demais camadas ampliam acima do zoom nativo.
+* Tempo de voo por parte de bateria passa a usar perfil trapezoidal de aceleracao (`segmentTimeS`, 4 m/s^2) em todos os segmentos, incluindo transito e retorno, no lugar do tempo fixo de 2.5 s por vertice.
+* Catalogo: "DJI Mini 3 / 3 Pro" passa a ser "DJI Mini 3 Pro" (mesma chave) e Air 3S identifica a variante 12 MP.
+
 ## [1.0.1] - 2026-11-22
 
 ### Adicionado

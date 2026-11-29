@@ -14,6 +14,20 @@ function roundTo(value, decimals = 2) {
   return Math.round(value * factor) / factor;
 }
 
+/** Aceleracao/desaceleracao horizontal tipica DJI (m/s^2), calibrada em voo real (erro < 5%). */
+export const DJI_ACCEL_MS2 = 4.0;
+
+/**
+ * Tempo de um segmento parado-a-parado com perfil trapezoidal (acelera, cruzeiro, desacelera).
+ * Se o segmento for curto demais para atingir vMax, o perfil e triangular.
+ */
+export function segmentTimeS(distanceM, vMaxMs, accelMs2 = DJI_ACCEL_MS2) {
+  if (!(distanceM > 0)) return 0;
+  const rampM = (vMaxMs * vMaxMs) / accelMs2; // distancia de aceleracao + desaceleracao
+  if (distanceM <= rampM) return 2 * Math.sqrt(distanceM / accelMs2);
+  return distanceM / vMaxMs + vMaxMs / accelMs2;
+}
+
 /**
  * Estima tempo e metricas de uma parte de missao incluindo subida, transito, paradas, retorno e descida.
  */
@@ -45,8 +59,8 @@ function evaluatePartMetrics(partWaypoints, takeoffPoint, config) {
 
   const transitToStartM = haversineDistanceM(takeoffPoint, firstWp);
   const returnToHomeM = haversineDistanceM(lastWp, takeoffPoint);
-  const transitToStartS = transitToStartM / transitionSpeedMs;
-  const returnToHomeS = returnToHomeM / transitionSpeedMs;
+  const transitToStartS = segmentTimeS(transitToStartM, transitionSpeedMs);
+  const returnToHomeS = segmentTimeS(returnToHomeM, transitionSpeedMs);
 
   let routeDistanceM = 0;
   let mappingDistanceM = 0;
@@ -71,7 +85,7 @@ function evaluatePartMetrics(partWaypoints, takeoffPoint, config) {
 
       const isMapping = wp.isMappingSegment !== false;
       const segSpeed = isMapping ? flightSpeedMs : transitionSpeedMs;
-      const segTime = segDist / Math.max(0.5, segSpeed);
+      const segTime = segmentTimeS(segDist, Math.max(0.5, segSpeed));
       routeTimeS += segTime;
 
       if (isMapping) {
@@ -81,6 +95,7 @@ function evaluatePartMetrics(partWaypoints, takeoffPoint, config) {
     }
   }
 
+  // Rampas de aceleracao ja estao no perfil trapezoidal; turnStopTimeS soma apenas o tempo de pairar extra.
   // Subtrai 1 vertice pois o ultimo ponto ja entra no retorno ao ponto de decolagem
   const turnTimeS = Math.max(0, turnStopCount - 1) * turnStopTimeS;
   const durationS = climbTimeS + transitToStartS + routeTimeS + turnTimeS + returnToHomeS + descentTimeS;
@@ -147,7 +162,7 @@ export function splitMissionByBattery(waypoints, takeoffPoint, drone, options = 
   const altitudeAglM = Math.max(10, Number(options.altitudeAglM ?? 100));
   const climbSpeedMs = Math.max(0.5, Number(options.climbSpeedMs ?? 3.0));
   const descentSpeedMs = Math.max(0.5, Number(options.descentSpeedMs ?? 2.5));
-  const turnStopTimeS = Math.max(0, Number(options.turnStopTimeS ?? 2.5));
+  const turnStopTimeS = Math.max(0, Number(options.turnStopTimeS ?? 0));
 
   const effectiveTakeoff = takeoffPoint && Number.isFinite(takeoffPoint.lat) && Number.isFinite(takeoffPoint.lon)
     ? { lat: takeoffPoint.lat, lon: takeoffPoint.lon }

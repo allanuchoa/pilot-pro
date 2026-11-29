@@ -118,15 +118,63 @@ export function parseCoordinatePair(text) {
   return { lat, lon };
 }
 
+const MAP_MAX_ZOOM = 21;
+const FALLBACK_MAX_LEVELS_UP = 4;
+
+/**
+ * Camada raster que, quando o tile nao existe (404), desenha o recorte ampliado do tile ancestral.
+ * A Esri devolve a imagem "Map data not yet available" onde nao ha zoom alto; com blankTile=false
+ * ela responde 404 e esta camada cai para o maior zoom disponivel naquela regiao.
+ */
+function createFallbackTileLayer(urlTemplate, options) {
+  const L = globalThis.L;
+  const FallbackLayer = L.GridLayer.extend({
+    createTile(coords, done) {
+      const size = this.getTileSize();
+      const tile = document.createElement('canvas');
+      tile.width = size.x;
+      tile.height = size.y;
+      const ctx = tile.getContext('2d');
+
+      const tryLevel = (levelsUp) => {
+        const factor = 2 ** levelsUp;
+        const img = new Image();
+        img.onload = () => {
+          const sw = img.width / factor;
+          const sh = img.height / factor;
+          ctx.drawImage(img, (coords.x % factor) * sw, (coords.y % factor) * sh, sw, sh, 0, 0, size.x, size.y);
+          done(null, tile);
+        };
+        img.onerror = () => {
+          if (levelsUp < FALLBACK_MAX_LEVELS_UP && coords.z - levelsUp > 0) {
+            tryLevel(levelsUp + 1);
+          } else {
+            done(new Error('Tile indisponivel'), tile);
+          }
+        };
+        img.src = L.Util.template(urlTemplate, {
+          x: Math.floor(coords.x / factor),
+          y: Math.floor(coords.y / factor),
+          z: coords.z - levelsUp
+        });
+      };
+
+      tryLevel(0);
+      return tile;
+    }
+  });
+  return new FallbackLayer(options);
+}
+
 function createBaseLayers(maptilerKey) {
   const L = globalThis.L;
 
-  const esriImagery = L.tileLayer(
-    'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+  const esriImagery = createFallbackTileLayer(
+    'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}?blankTile=false',
     {
       attribution: 'Tiles &copy; Esri',
-      maxZoom: 19,
-      maxNativeZoom: 18
+      maxZoom: MAP_MAX_ZOOM,
+      maxNativeZoom: 19
     }
   );
 
@@ -134,7 +182,7 @@ function createBaseLayers(maptilerKey) {
     'https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',
     {
       attribution: '&copy; Esri',
-      maxZoom: 19,
+      maxZoom: MAP_MAX_ZOOM,
       maxNativeZoom: 17,
       opacity: 0.92
     }
@@ -144,7 +192,7 @@ function createBaseLayers(maptilerKey) {
     'https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}',
     {
       attribution: '&copy; Esri',
-      maxZoom: 19,
+      maxZoom: MAP_MAX_ZOOM,
       maxNativeZoom: 17,
       opacity: 0.55
     }
@@ -158,7 +206,7 @@ function createBaseLayers(maptilerKey) {
     'https://services.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}',
     {
       attribution: 'Tiles &copy; Esri',
-      maxZoom: 19,
+      maxZoom: MAP_MAX_ZOOM,
       maxNativeZoom: 16
     }
   );
@@ -166,7 +214,7 @@ function createBaseLayers(maptilerKey) {
     'https://services.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}',
     {
       attribution: '&copy; Esri',
-      maxZoom: 19,
+      maxZoom: MAP_MAX_ZOOM,
       maxNativeZoom: 16
     }
   );
@@ -191,7 +239,8 @@ function createBaseLayers(maptilerKey) {
         'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
         {
           attribution: '&copy; OpenStreetMap contributors',
-          maxZoom: 19
+          maxZoom: MAP_MAX_ZOOM,
+          maxNativeZoom: 19
         }
       )
     }
@@ -205,7 +254,8 @@ function createBaseLayers(maptilerKey) {
         `https://api.maptiler.com/maps/satellite/{z}/{x}/{y}.jpg?key=${encodeURIComponent(maptilerKey.trim())}`,
         {
           attribution: '&copy; MapTiler &copy; OpenStreetMap',
-          maxZoom: 20
+          maxZoom: MAP_MAX_ZOOM,
+          maxNativeZoom: 20
         }
       )
     };
@@ -340,7 +390,8 @@ export class MapController {
       center: options.center || DEFAULT_CENTER,
       zoom: options.zoom || DEFAULT_ZOOM,
       zoomControl: false,
-      preferCanvas: true
+      preferCanvas: true,
+      maxZoom: MAP_MAX_ZOOM
     });
 
     L.control.zoom({ position: 'bottomleft' }).addTo(this.map);

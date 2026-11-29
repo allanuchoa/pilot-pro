@@ -32,6 +32,7 @@ import {
   parseSingleCoordinate
 } from './js/map-controller.js';
 import { renderElevationProfile } from './js/profile-chart.js';
+import { latLonToUtm, utmToLatLon, parseUtmText, buildUtmTxt } from './js/utm.js';
 import {
   listMissions,
   saveMission,
@@ -47,6 +48,8 @@ const DEFAULT_PARAMS = {
   frontOverlapPct: 75,
   sideOverlapPct: 65,
   maxSpeedMs: 9.0,
+  shutterDenominator: 500,
+  limitToBlurFree: false,
   intervalMode: 'auto',
   rotationDeg: 0,
   overshootM: 15,
@@ -431,6 +434,12 @@ function syncAllInputsFromState() {
   const strEl = $('toggle-straighten-path');
   if (strEl) strEl.checked = Boolean(state.params.straightenFlightPath);
 
+  const shutterEl = $('input-shutter');
+  if (shutterEl) shutterEl.value = String(state.params.shutterDenominator);
+
+  const blurToggleEl = $('toggle-limit-blur');
+  if (blurToggleEl) blurToggleEl.checked = Boolean(state.params.limitToBlurFree);
+
   const finishEl = $('select-finish-action');
   if (finishEl) finishEl.value = state.params.finishAction;
 
@@ -462,6 +471,8 @@ function renderPhotogrammetryReadout() {
   if (speedEl) {
     speedEl.textContent = `${p.flightSpeedMs.toFixed(1)} m/s (${p.effectiveFrontOverlapPct.toFixed(0)}%)`;
   }
+  const blurEl = $('readout-blur-speed');
+  if (blurEl) blurEl.textContent = `${p.blurFreeSpeedMs.toFixed(1)} m/s`;
 
   const metricGsd = $('metric-gsd');
   const metricSpacing = $('metric-spacing');
@@ -533,6 +544,18 @@ function renderTelemetryAndParts() {
 
   if (areaEl) {
     areaEl.textContent = state.areaSqm > 0 ? formatArea(state.areaSqm) : '--';
+  }
+
+  const storageEl = $('readout-storage');
+  if (storageEl) {
+    const photos = state.splitResult ? state.splitResult.totals.estimatedPhotos : 0;
+    const drone = getActiveDrone();
+    // shortcut: ~0.5 MB por megapixel em JPEG DJI; trocar por tamanho medido por drone se houver dados reais
+    const mbPerPhoto = drone ? (drone.image_width_px * drone.image_height_px / 1e6) * 0.5 : 6;
+    const totalMb = photos * mbPerPhoto;
+    storageEl.textContent = photos > 0
+      ? (totalMb >= 1024 ? `~${(totalMb / 1024).toFixed(1)} GB` : `~${Math.round(totalMb)} MB`)
+      : '--';
   }
 
   if (!state.splitResult || state.splitResult.parts.length === 0) {
@@ -646,12 +669,15 @@ function renderProfileChartUI() {
   }
 }
 
+function getActiveWaypoints() {
+  return state.elevationResult && state.elevationResult.waypoints.length >= 2
+    ? state.elevationResult.waypoints
+    : (state.rawRoute ? state.rawRoute.waypoints : []);
+}
+
 function recomputeSplitAndRenderMap() {
   const drone = getActiveDrone();
-  const activeWaypoints =
-    state.elevationResult && state.elevationResult.waypoints.length >= 2
-      ? state.elevationResult.waypoints
-      : (state.rawRoute ? state.rawRoute.waypoints : []);
+  const activeWaypoints = getActiveWaypoints();
 
   if (!activeWaypoints || activeWaypoints.length < 2) {
     state.splitResult = null;
@@ -773,7 +799,9 @@ function recomputeMission({ fetchElevation = true } = {}) {
     frontOverlapPct: state.params.frontOverlapPct,
     sideOverlapPct: state.params.sideOverlapPct,
     maxSpeedMs: state.params.maxSpeedMs,
-    intervalMode: state.params.intervalMode
+    intervalMode: state.params.intervalMode,
+    shutterDenominator: state.params.shutterDenominator,
+    limitToBlurFree: state.params.limitToBlurFree
   });
 
   renderPhotogrammetryReadout();
@@ -1041,6 +1069,35 @@ async function handleExportAll() {
     showToast(`Arquivo ${pkg.filename} gerado com sucesso.`, 'success');
   } catch (err) {
     showToast(err.message || 'Falha ao exportar pacote KMZ.', 'danger');
+  }
+}
+
+function buildMissionUtmTxt() {
+  const validationError = validateBeforeExport();
+  if (validationError) throw new Error(validationError);
+  return buildUtmTxt(getActiveWaypoints(), state.params.altitudeM);
+}
+
+function handleExportUtmTxt() {
+  try {
+    const txt = buildMissionUtmTxt();
+    const filenameInput = $('export-filename-input');
+    const slug = slugifyMissionName((filenameInput && filenameInput.value.trim()) || state.missionName);
+    triggerBlobDownload(new Blob([txt], { type: 'text/plain;charset=utf-8' }), `${slug}-utm.txt`);
+    showToast('TXT UTM gerado com sucesso.', 'success');
+  } catch (err) {
+    showToast(err.message || 'Falha ao gerar TXT UTM.', 'danger');
+  }
+}
+
+async function handleCopyUtm() {
+  try {
+    const txt = buildMissionUtmTxt();
+    if (!navigator.clipboard) throw new Error('Area de transferencia indisponivel neste navegador.');
+    await navigator.clipboard.writeText(txt);
+    showToast('Coordenadas UTM copiadas.', 'success');
+  } catch (err) {
+    showToast(err.message || 'Falha ao copiar coordenadas.', 'danger');
   }
 }
 
@@ -1460,8 +1517,19 @@ function bindStaticListenersOnce() {
       const file = fileInput.files && fileInput.files[0];
       if (!file) return;
       try {
-        const text = await file.text();
-        const parsed = parseAreaFile(file.name, text);
+        let sourceName = file.name;
+        let text;
+        if (file.name.toLowerCase().endsWith('.kmz')) {
+          if (!globalThis.JSZip) throw new Error('Leitor de KMZ indisponivel (JSZip nao carregado).');
+          const zip = await globalThis.JSZip.loadAsync(file);
+          const kmlEntry = Object.values(zip.files).find((f) => !f.dir && f.name.toLowerCase().endsWith('.kml'));
+          if (!kmlEntry) throw new Error('KMZ sem arquivo .kml interno.');
+          text = await kmlEntry.async('string');
+          sourceName = kmlEntry.name;
+        } else {
+          text = await file.text();
+        }
+        const parsed = parseAreaFile(sourceName, text);
         state.areaGeoJson = parsed.geojson;
         state.takeoffPoint = null;
         state.takeoffIsSuggested = false;
@@ -1577,16 +1645,96 @@ function bindStaticListenersOnce() {
   const gotoLatInput = $('input-goto-lat');
   const gotoLonInput = $('input-goto-lon');
 
+  const utmXInput = $('input-utm-x');
+  const utmYInput = $('input-utm-y');
+  const utmZoneInput = $('input-utm-zone');
+
+  const fillUtmFromLatLon = (lat, lon) => {
+    const u = latLonToUtm(lat, lon);
+    if (utmXInput) utmXInput.value = u.easting.toFixed(4);
+    if (utmYInput) utmYInput.value = u.northing.toFixed(4);
+    if (utmZoneInput) utmZoneInput.value = `${u.zone}${u.hemisphere}`;
+  };
+
+  const readLatLonInputs = () => {
+    const rawLat = gotoLatInput ? gotoLatInput.value.trim() : '';
+    const rawLon = gotoLonInput ? gotoLonInput.value.trim() : '';
+    const pair = parseCoordinatePair(rawLat) || parseCoordinatePair(rawLon);
+    if (pair) return pair;
+    const lat = parseSingleCoordinate(rawLat);
+    const lon = parseSingleCoordinate(rawLon);
+    if (lat === null || lon === null) throw new Error('Latitude/longitude invalidas.');
+    return { lat, lon };
+  };
+
   const handleCoordPaste = (ev) => {
     const pasted = ev.clipboardData && ev.clipboardData.getData('text');
     if (!pasted) return;
-    const pair = parseCoordinatePair(pasted);
+    let pair = null;
+    try {
+      pair = parseCoordinatePair(pasted) || parseUtmText(pasted);
+    } catch (err) {
+      ev.preventDefault();
+      showToast(err.message, 'danger');
+      return;
+    }
     if (!pair) return;
     ev.preventDefault();
     if (gotoLatInput) gotoLatInput.value = pair.lat.toFixed(6);
     if (gotoLonInput) gotoLonInput.value = pair.lon.toFixed(6);
+    try { fillUtmFromLatLon(pair.lat, pair.lon); } catch { /* fora da faixa UTM: mantem so lat/lon */ }
     showToast('Coordenadas preenchidas automaticamente.', 'success');
   };
+
+  [utmXInput, utmYInput, utmZoneInput].forEach((el) => {
+    if (el) el.addEventListener('paste', handleCoordPaste);
+  });
+
+  const btnGeoToUtm = $('btn-geo-to-utm');
+  if (btnGeoToUtm) {
+    btnGeoToUtm.addEventListener('click', () => {
+      try {
+        const { lat, lon } = readLatLonInputs();
+        fillUtmFromLatLon(lat, lon);
+      } catch (err) {
+        showToast(err.message, 'danger');
+      }
+    });
+  }
+
+  const btnUtmToGeo = $('btn-utm-to-geo');
+  if (btnUtmToGeo) {
+    btnUtmToGeo.addEventListener('click', () => {
+      try {
+        const zoneMatch = String(utmZoneInput ? utmZoneInput.value : '').trim().match(/^(\d{1,2})\s*([NS])?$/i);
+        if (!zoneMatch) throw new Error('Informe a zona UTM (ex.: 24S).');
+        const { lat, lon } = utmToLatLon(
+          Number(zoneMatch[1]),
+          zoneMatch[2] || 'S', // padrao Brasil: hemisferio sul, como no conversor Python
+          Number(String(utmXInput ? utmXInput.value : '').replace(',', '.')),
+          Number(String(utmYInput ? utmYInput.value : '').replace(',', '.'))
+        );
+        if (gotoLatInput) gotoLatInput.value = lat.toFixed(7);
+        if (gotoLonInput) gotoLonInput.value = lon.toFixed(7);
+      } catch (err) {
+        showToast(err.message, 'danger');
+      }
+    });
+  }
+
+  const btnPopoverCopyUtm = $('btn-popover-copy-utm');
+  if (btnPopoverCopyUtm) btnPopoverCopyUtm.addEventListener('click', () => handleCopyUtm());
+  const btnPopoverUtmTxt = $('btn-popover-utm-txt');
+  if (btnPopoverUtmTxt) btnPopoverUtmTxt.addEventListener('click', () => handleExportUtmTxt());
+
+  const btnGotoClear = $('btn-goto-clear');
+  if (btnGotoClear) {
+    btnGotoClear.addEventListener('click', () => {
+      [gotoLatInput, gotoLonInput, utmXInput, utmYInput, utmZoneInput].forEach((el) => {
+        if (el) el.value = '';
+      });
+    });
+  }
 
   if (gotoLatInput) gotoLatInput.addEventListener('paste', handleCoordPaste);
   if (gotoLonInput) gotoLonInput.addEventListener('paste', handleCoordPaste);
@@ -1610,19 +1758,11 @@ function bindStaticListenersOnce() {
   if (btnGotoSubmit) {
     btnGotoSubmit.addEventListener('click', () => {
       if (!state.mapController) return;
-      const rawLat = gotoLatInput ? gotoLatInput.value.trim() : '';
-      const rawLon = gotoLonInput ? gotoLonInput.value.trim() : '';
       try {
-        const inlinePair = parseCoordinatePair(rawLat) || parseCoordinatePair(rawLon);
-        if (inlinePair) {
-          if (gotoLatInput) gotoLatInput.value = inlinePair.lat.toFixed(6);
-          if (gotoLonInput) gotoLonInput.value = inlinePair.lon.toFixed(6);
-          state.mapController.goToCoordinates(inlinePair.lat, inlinePair.lon, 16);
-        } else {
-          const parsedLat = parseSingleCoordinate(rawLat);
-          const parsedLon = parseSingleCoordinate(rawLon);
-          state.mapController.goToCoordinates(parsedLat, parsedLon, 16);
-        }
+        const { lat, lon } = readLatLonInputs();
+        if (gotoLatInput) gotoLatInput.value = lat.toFixed(6);
+        if (gotoLonInput) gotoLonInput.value = lon.toFixed(6);
+        state.mapController.goToCoordinates(lat, lon, 16);
         closePopovers();
       } catch (err) {
         showToast(err.message, 'danger');
@@ -1922,6 +2062,26 @@ function bindStaticListenersOnce() {
   }
 
   // Toggles de geometria
+  const shutterInput = $('input-shutter');
+  if (shutterInput) {
+    shutterInput.addEventListener('change', () => {
+      const val = Math.max(60, Math.min(8000, Math.round(Number(shutterInput.value) || 500)));
+      state.params.shutterDenominator = val;
+      shutterInput.value = String(val);
+      markMissionDirty();
+      recomputeMission({ fetchElevation: false });
+    });
+  }
+
+  const blurToggle = $('toggle-limit-blur');
+  if (blurToggle) {
+    blurToggle.addEventListener('change', () => {
+      state.params.limitToBlurFree = blurToggle.checked;
+      markMissionDirty();
+      recomputeMission({ fetchElevation: false });
+    });
+  }
+
   const revToggle = $('toggle-reverse-direction');
   if (revToggle) {
     revToggle.addEventListener('change', () => {
@@ -2007,6 +2167,12 @@ function bindStaticListenersOnce() {
   const btnExportAll = $('btn-export-download-all');
   if (btnExportAll) {
     btnExportAll.addEventListener('click', () => handleExportAll());
+  }
+  const btnUtmTxt = $('btn-export-utm-txt');
+  if (btnUtmTxt) btnUtmTxt.addEventListener('click', () => handleExportUtmTxt());
+  const btnCopyUtm = $('btn-copy-utm');
+  if (btnCopyUtm) {
+    btnCopyUtm.addEventListener('click', () => handleCopyUtm());
   }
 
   const exportPartsList = $('export-parts-list');
@@ -2144,10 +2310,26 @@ async function initApp(session) {
   syncAllInputsFromState();
   updateSaveStatusUI();
   recomputeMission({ fetchElevation: false });
+  showFirstUseHintOnce();
 
   window.setTimeout(() => {
     if (state.mapController) state.mapController.invalidateSize();
   }, 150);
+}
+
+function showFirstUseHintOnce() {
+  const key = 'ppr-first-use-hint-seen';
+  try {
+    if (localStorage.getItem(key)) return;
+    localStorage.setItem(key, '1');
+  } catch {
+    // storage bloqueado: mostra a dica mesmo assim
+  }
+  showToast(
+    'Primeiro passo: escolha a aeronave e a resolucao (12/50 MP) iguais as que voce vai usar no DJI Fly. Depois desenhe ou importe a area.',
+    'default',
+    9000
+  );
 }
 
 let bootInProgress = false;

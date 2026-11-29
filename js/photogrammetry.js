@@ -2,6 +2,9 @@
 
 export const ALLOWED_INTERVALS = Object.freeze([2, 3, 4, 5]);
 
+/** Arrasto maximo tolerado durante a exposicao, em pixels. */
+export const BLUR_BUDGET_PX = 0.7;
+
 function roundTo(value, decimals = 4) {
   const factor = 10 ** decimals;
   return Math.round(value * factor) / factor;
@@ -16,6 +19,8 @@ function roundTo(value, decimals = 4) {
  * @param {number} [params.sideOverlapPct=65] Sobreposicao lateral alvo (0 a 95%)
  * @param {number} [params.maxSpeedMs=9.0] Velocidade maxima desejada em m/s
  * @param {'auto'|2|3|4|5|'2'|'3'|'4'|'5'} [params.intervalMode='auto'] Modo de selecao de intervalo
+ * @param {number} [params.shutterDenominator=500] Velocidade do obturador 1/x s
+ * @param {boolean} [params.limitToBlurFree=false] Trava a velocidade no maximo sem motion blur
  * @returns {object}
  */
 export function calculatePhotogrammetry(drone, params = {}) {
@@ -72,10 +77,21 @@ export function calculatePhotogrammetry(drone, params = {}) {
   const photoDistanceM = heightM * (1 - frontOverlap);
 
   const hasExplicitMaxSpeed = params.maxSpeedMs !== undefined && params.maxSpeedMs !== null && params.maxSpeedMs !== '';
-  const requestedMaxSpeed = hasExplicitMaxSpeed ? Number(params.maxSpeedMs) : 9.0;
+  let requestedMaxSpeed = hasExplicitMaxSpeed ? Number(params.maxSpeedMs) : 9.0;
 
   if (!Number.isFinite(requestedMaxSpeed) || requestedMaxSpeed <= 0) {
     throw new Error('Velocidade maxima deve ser um numero positivo.');
+  }
+
+  // Velocidade maxima sem motion blur: arrasto na exposicao <= BLUR_BUDGET_PX pixels
+  const shutterDenominator = Number(params.shutterDenominator ?? 500);
+  if (!Number.isFinite(shutterDenominator) || shutterDenominator <= 0) {
+    throw new Error('Velocidade do obturador deve ser um numero positivo (1/x s).');
+  }
+  const blurFreeSpeedMs = BLUR_BUDGET_PX * (gsdCm / 100) * shutterDenominator;
+  const limitToBlurFree = Boolean(params.limitToBlurFree);
+  if (limitToBlurFree) {
+    requestedMaxSpeed = Math.min(requestedMaxSpeed, blurFreeSpeedMs);
   }
 
   let intervalS = 2;
@@ -112,7 +128,7 @@ export function calculatePhotogrammetry(drone, params = {}) {
     }
     intervalS = manualDt;
     const requiredSpeed = photoDistanceM / intervalS;
-    const manualCap = hasExplicitMaxSpeed ? requestedMaxSpeed : Math.max(maxSafeSpeedMs, 15.0);
+    const manualCap = hasExplicitMaxSpeed || limitToBlurFree ? requestedMaxSpeed : Math.max(maxSafeSpeedMs, 15.0);
 
     if (requiredSpeed > manualCap + 1e-9) {
       flightSpeedMs = manualCap;
@@ -140,6 +156,14 @@ export function calculatePhotogrammetry(drone, params = {}) {
       level: 'warning',
       code: 'ROLLING_SHUTTER',
       message: `Risco de arrasto (rolling shutter): ${reasons.join(' e ')}.`
+    });
+  }
+
+  if (flightSpeedMs > blurFreeSpeedMs + 1e-9) {
+    alerts.push({
+      level: 'warning',
+      code: 'MOTION_BLUR',
+      message: `Risco de motion blur: ${roundTo(flightSpeedMs, 2)} m/s acima do maximo sem arrasto (${roundTo(blurFreeSpeedMs, 2)} m/s a 1/${shutterDenominator} s). Aumente o obturador ou ative "Limitar ao anti-blur".`
     });
   }
 
@@ -188,6 +212,7 @@ export function calculatePhotogrammetry(drone, params = {}) {
     flightSpeedMs: roundTo(flightSpeedMs, 4),
     effectiveFrontOverlapPct: roundTo(effectiveFrontOverlapPct, 2),
     speedLimited,
+    blurFreeSpeedMs: roundTo(blurFreeSpeedMs, 4),
     alerts
   };
 }

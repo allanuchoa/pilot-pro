@@ -17,7 +17,8 @@ import {
   densifyWaypointsForTerrain,
   computeRelativeAltitudes
 } from '../js/elevation.js';
-import { splitMissionByBattery, BATTERY_PALETTE } from '../js/battery-splitter.js';
+import { splitMissionByBattery, BATTERY_PALETTE, segmentTimeS } from '../js/battery-splitter.js';
+import { latLonToUtm, utmToLatLon, parseUtmText, buildUtmTxt } from '../js/utm.js';
 import {
   slugifyMissionName,
   buildTemplateKml,
@@ -88,16 +89,19 @@ class MockJSZip {
 // 1. drones.js
 // ============================================================================
 
-await test('drones.js: catalogo possui os 5 modelos oficiais DJI Fly', () => {
-  assert.equal(BUILTIN_DRONES.length, 5);
+await test('drones.js: catalogo possui os modelos oficiais DJI Fly com Mini 4 Pro como padrao', () => {
   const keys = BUILTIN_DRONES.map((d) => d.drone_key);
   assert.deepEqual(keys, [
     'dji-mini-4-pro',
     'dji-mini-3-pro',
+    'dji-mini-5-pro-50mp',
+    'dji-mini-5-pro',
     'dji-air-3',
     'dji-air-3s',
+    'dji-air-3s-50mp',
     'dji-mavic-3'
   ]);
+  assert.equal(new Set(keys).size, keys.length);
 
   const mini4 = getDroneByKey('dji-mini-4-pro');
   assert.ok(mini4);
@@ -542,6 +546,65 @@ await test('map-controller.js: parseCoordinatePair interpreta Google Earth, deci
   assert.equal(parseSingleCoordinate('-3.964863°'), -3.964863);
   assert.equal(parseCoordinatePair('95.0, -38.37'), null);
   assert.equal(parseCoordinatePair('texto invalido'), null);
+});
+
+// ============================================================================
+// Tempo trapezoidal, anti-blur e UTM
+// ============================================================================
+
+await test('battery-splitter.js: segmentTimeS usa perfil trapezoidal/triangular (a = 4 m/s2)', () => {
+  // Longo: 100 m a 8 m/s -> 100/8 + 8/4 = 14.5 s
+  assert.ok(Math.abs(segmentTimeS(100, 8) - 14.5) < 1e-9);
+  // Curto (< v^2/a = 16 m): triangular 2*sqrt(d/a)
+  assert.ok(Math.abs(segmentTimeS(9, 8) - 3) < 1e-9);
+  assert.equal(segmentTimeS(0, 8), 0);
+  // Continuidade na fronteira trapezio/triangulo
+  assert.ok(Math.abs(segmentTimeS(16, 8) - (16 / 8 + 8 / 4)) < 1e-9);
+});
+
+await test('photogrammetry.js: velocidade anti-blur, alerta e trava opcional', () => {
+  const mini4 = getDroneByKey('dji-mini-4-pro');
+  const base = { altitudeM: 100, frontOverlapPct: 75, sideOverlapPct: 65, maxSpeedMs: 15, shutterDenominator: 500 };
+  const free = calculatePhotogrammetry(mini4, base);
+  const expectedBlur = 0.7 * (free.gsdCm / 100) * 500;
+  assert.ok(Math.abs(free.blurFreeSpeedMs - expectedBlur) < 0.01);
+
+  const slowShutter = calculatePhotogrammetry(mini4, { ...base, shutterDenominator: 100, intervalMode: 2 });
+  assert.ok(slowShutter.alerts.some((a) => a.code === 'MOTION_BLUR'));
+
+  const locked = calculatePhotogrammetry(mini4, { ...base, shutterDenominator: 100, intervalMode: 2, limitToBlurFree: true });
+  assert.ok(locked.flightSpeedMs <= locked.blurFreeSpeedMs + 1e-6);
+  assert.ok(!locked.alerts.some((a) => a.code === 'MOTION_BLUR'));
+  assert.ok(locked.effectiveFrontOverlapPct > 75);
+});
+
+await test('utm.js: conversao geo <-> UTM SIRGAS 2000 confere com pyproj (EPSG:31984)', () => {
+  const u = latLonToUtm(-3.964825, -38.377782);
+  assert.equal(u.zone, 24);
+  assert.equal(u.hemisphere, 'S');
+  assert.equal(u.epsg, 31984);
+  assert.ok(Math.abs(u.easting - 569074.0376) < 0.01);
+  assert.ok(Math.abs(u.northing - 9561734.7583) < 0.01);
+
+  const back = utmToLatLon(24, 'S', u.easting, u.northing);
+  assert.ok(Math.abs(back.lat - (-3.964825)) < 1e-8);
+  assert.ok(Math.abs(back.lon - (-38.377782)) < 1e-8);
+
+  const sp = parseUtmText('23S 330933 7393365');
+  assert.ok(Math.abs(sp.lat - (-23.5613)) < 1e-4);
+  assert.ok(Math.abs(sp.lon - (-46.6565)) < 1e-4);
+  assert.equal(parseUtmText('-3.96, -38.37'), null);
+  assert.throws(() => utmToLatLon(61, 'S', 500000, 9000000));
+
+  const txt = buildUtmTxt([
+    { lat: -3.964825, lon: -38.377782, executeHeightM: 100 },
+    { lat: -3.965, lon: -38.378 }
+  ], 80);
+  const lines = txt.trim().split('\n');
+  assert.ok(lines[0].includes('zona 24S') && lines[0].includes('EPSG:31984'));
+  assert.equal(lines[2], 'Ponto,X,Y,H_rel');
+  assert.ok(lines[3].startsWith('1,569074.038,9561734.758,100.0'));
+  assert.ok(lines[4].endsWith(',80.0'));
 });
 
 console.log(`\nResumo: ${passed} passou, ${failed} falhou.`);
