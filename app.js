@@ -4,7 +4,7 @@
  * geracao de rotas, elevacao Terrain Follow, divisor multi-bateria, exportador WPML e Supabase.
  */
 
-import { BUILTIN_DRONES, getDroneByKey, validateCustomDrone } from './js/drones.js';
+import { BUILTIN_DRONES, getDroneByKey, validateCustomDrone, getAvgPhotoMb } from './js/drones.js';
 import { calculatePhotogrammetry } from './js/photogrammetry.js';
 import {
   computeAreaSqm,
@@ -13,18 +13,31 @@ import {
   generateSimpleGrid,
   generateDoubleGrid,
   generateCorridor,
-  parseAreaFile
+  parseAreaFile,
+  haversineDistanceM,
+  OBLIQUE_EDGE_FACTOR
 } from './js/geometry.js';
 import {
   densifyWaypointsForTerrain,
   computeRelativeAltitudes,
-  fetchElevations
+  fetchElevations,
+  computeLookPoints,
+  evaluateObliqueRelief
 } from './js/elevation.js';
-import { splitMissionByBattery } from './js/battery-splitter.js';
+import {
+  splitMissionByBattery,
+  planSingleMission,
+  resumeFromWaypoint,
+  buildValidationMission,
+  estimatePhotosByPass,
+  BATTERY_PALETTE
+} from './js/battery-splitter.js';
 import {
   slugifyMissionName,
   exportSinglePartKmz,
-  exportMissionPackage
+  exportMissionPackage,
+  GIMBAL_YAW_LOGIC_VERSION,
+  toRcNumber
 } from './js/wpml-exporter.js';
 import {
   createMapController,
@@ -40,7 +53,9 @@ import {
   deleteMission,
   listCustomDrones,
   saveCustomDrone,
-  deleteCustomDrone
+  deleteCustomDrone,
+  listDroneValidations,
+  saveDroneValidation
 } from './js/storage.js';
 
 const DEFAULT_PARAMS = {
@@ -61,7 +76,26 @@ const DEFAULT_PARAMS = {
   finishAction: 'goHome',
   triggerMode: 'wpml',
   maxWaypointsPerPart: 99,
-  batteryReservePct: 20
+  batteryReservePct: 20,
+  // Dupla 3D (docs/specs/dupla-3d-hibrida.md). Missao salva sem doubleGridProfile abre como 'cross_nadir'.
+  doubleGridProfile: 'hybrid',
+  obliquePitchDeg: -60,
+  coverOuterFacades: true,
+  exportFormat: 'single',
+  includeValidationMission: null // null = automatico (ligado nos perfis com obliqua)
+};
+
+const PROFILE_HELP = {
+  hybrid: 'G1 nadir (-90) + G2 obliqua em diagonal (camera a 45 graus da linha): fachadas dos 4 lados com poucas fotos a mais.',
+  full_oblique: 'G1 e G2 obliquas olhando para frente: maximo de fachadas, dataset e tempo maiores.',
+  cross_nadir: 'G1 e G2 a -90 (comportamento antigo): ortomosaico e MDS mais robustos, pouca fachada.'
+};
+
+const PROFILE_LABELS = {
+  grid: 'Grade Simples',
+  hybrid: 'Hibrido',
+  cross_nadir: 'Nadir Cruzado',
+  full_oblique: 'Obliquo Completo'
 };
 
 const state = {
@@ -96,7 +130,17 @@ const state = {
   elevationDebounceTimer: null,
 
   splitResult: null,
-  areaSqm: 0
+  plan: null,
+  areaSqm: 0,
+
+  photogrammetry2: null,
+  reliefResult: null,
+  reliefStatus: 'idle',
+  reliefError: null,
+  reliefAbortController: null,
+  validations: [],
+  validationsStatus: 'idle',
+  compareTimer: null
 };
 
 function $(id) {
@@ -219,6 +263,8 @@ function clearRuntimeState() {
   state.rawRoute = null;
   state.elevationResult = null;
   state.splitResult = null;
+  state.plan = null;
+  cancelReliefCheck();
   state.customDrones = [];
   state.missionsCache = [];
 }
@@ -240,7 +286,7 @@ function closeModal(modalId) {
 }
 
 function closeAllModals() {
-  ['modal-export', 'modal-missions', 'modal-custom-drone', 'modal-dji-guide'].forEach(closeModal);
+  ['modal-export', 'modal-flight-sheet', 'modal-missions', 'modal-custom-drone', 'modal-dji-guide'].forEach(closeModal);
 }
 
 function closePopovers() {
@@ -330,6 +376,7 @@ function renderDroneSpecSummary(drone) {
     `Sensor ${drone.sensor_width_mm}x${drone.sensor_height_mm}mm | ` +
     `Focal ${drone.focal_length_mm}mm | ${drone.image_width_px}x${drone.image_height_px}px | ` +
     `${drone.max_flight_time_min} min | ${shutter}`;
+  renderDroneValidationSeal();
 }
 
 function syncMissionTypeUI() {
@@ -343,6 +390,72 @@ function syncMissionTypeUI() {
   const corridorGroup = $('corridor-width-group');
   if (corridorGroup) {
     corridorGroup.hidden = state.missionType !== 'corridor';
+  }
+  syncProfileUI();
+}
+
+function isDoubleGrid() {
+  return state.missionType === 'double_grid';
+}
+
+function hasOblique() {
+  return isDoubleGrid() && state.params.doubleGridProfile !== 'cross_nadir';
+}
+
+function clampObliquePitch(value) {
+  const n = Math.round(Number(value));
+  return Number.isFinite(n) ? Math.max(-75, Math.min(-45, n)) : -60;
+}
+
+function includeValidationMission() {
+  const v = state.params.includeValidationMission;
+  return v === null || v === undefined ? hasOblique() : Boolean(v);
+}
+
+/** Perfil 3D, angulo obliquo e fachadas (so na Dupla 3D); o slider global de gimbal some na Dupla 3D. */
+function syncProfileUI() {
+  const isDouble = isDoubleGrid();
+  const profile = state.params.doubleGridProfile;
+  const block = $('double-grid-profile-block');
+  if (block) block.hidden = !isDouble;
+  const gimbalField = $('gimbal-field');
+  if (gimbalField) gimbalField.hidden = isDouble;
+
+  document.querySelectorAll('#double-grid-profile-group [data-profile]').forEach((btn) => {
+    const active = btn.dataset.profile === profile;
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  });
+
+  const help = $('double-grid-profile-help');
+  if (help) help.textContent = PROFILE_HELP[profile] || '';
+
+  const oblique = profile !== 'cross_nadir';
+  const pitchField = $('oblique-pitch-field');
+  const facadesField = $('outer-facades-field');
+  if (pitchField) pitchField.hidden = !oblique;
+  if (facadesField) facadesField.hidden = !oblique;
+
+  const facadesToggle = $('toggle-outer-facades');
+  if (facadesToggle) facadesToggle.checked = state.params.coverOuterFacades !== false;
+
+  // d = 0.5 * H * tan(theta): mostra o quanto a grade obliqua avanca alem da borda
+  const badge = $('facades-extension-badge');
+  if (badge) {
+    const theta = ((90 - Math.abs(clampObliquePitch(state.params.obliquePitchDeg))) * Math.PI) / 180;
+    const d = OBLIQUE_EDGE_FACTOR * state.params.altitudeM * Math.tan(theta);
+    badge.textContent = `(+${Math.round(d)} m)`;
+  }
+
+  if (!isDouble) {
+    const legend = $('map-pass-legend');
+    if (legend) legend.hidden = true;
+    if (state.mapController) state.mapController.passFilter = 'all';
+    document.querySelectorAll('#pass-filter-group [data-pass-filter]').forEach((item) => {
+      const active = item.dataset.passFilter === 'all';
+      item.classList.toggle('is-active', active);
+      item.setAttribute('aria-pressed', String(active));
+    });
   }
 }
 
@@ -415,6 +528,7 @@ function syncAllInputsFromState() {
     ['input-rotation', 'range-rotation', state.params.rotationDeg],
     ['input-overshoot', 'range-overshoot', state.params.overshootM],
     ['input-gimbal', 'range-gimbal', state.params.gimbalPitchDeg],
+    ['input-oblique-pitch', 'range-oblique-pitch', clampObliquePitch(state.params.obliquePitchDeg)],
     ['input-corridor-width', 'range-corridor-width', state.params.corridorWidthM]
   ];
 
@@ -485,14 +599,93 @@ function renderPhotogrammetryReadout() {
   syncTriggerModeUI();
 }
 
+function formatMb(mb) {
+  if (!Number.isFinite(mb) || mb <= 0) return '--';
+  return mb >= 1024 ? `~${(mb / 1024).toFixed(1)} GB` : `~${Math.round(mb)} MB`;
+}
+
+/** Leitura em duas colunas (Grade 1 / Grade 2 + total) na Dupla 3D; uma coluna nos demais tipos. */
+function renderDualReadout() {
+  const single = $('photogrammetry-readout');
+  const dual = $('photogrammetry-readout-dual');
+  const on = isDoubleGrid() && Boolean(state.photogrammetry2);
+  if (single) single.hidden = on;
+  if (!dual) return;
+  dual.hidden = !on;
+  if (!on) return;
+
+  const passes = [state.photogrammetry, state.photogrammetry2];
+  const drone = getActiveDrone();
+  const mbPerPhoto = getAvgPhotoMb(drone);
+  // Mesmo modelo do planejador de baterias: total == telemetria
+  const byPass = estimatePhotosByPass(getActiveWaypoints(), { ...splitOptions(), drone });
+  // ponytail: total = planejador (soma por bateria, igual a telemetria); G1/G2 repartidos pela proporcao do
+  // estimatePhotosByPass da rota inteira. Trocar por contagem por grade por bateria se o splitter expuser.
+  const plannerTotal = state.splitResult ? state.splitResult.totals.estimatedPhotos : byPass.total;
+  const g1 = byPass.total > 0 ? Math.round((plannerTotal * byPass[1]) / byPass.total) : 0;
+  const photos = [g1, Math.max(0, plannerTotal - g1)];
+  const totalPhotos = plannerTotal;
+  const gsd = (p) => (p.thetaDeg > 0
+    ? `${p.gsdCm.toFixed(2)} / ${p.gsdCenterCm.toFixed(2)}`
+    : p.gsdCm.toFixed(2));
+  const rows = [
+    ['Gimbal', passes.map((p) => String(Math.round(-90 + p.thetaDeg))), ''],
+    ['GSD cm/px', passes.map(gsd), ''],
+    ['Espacamento', passes.map((p) => `${p.lineSpacingM.toFixed(1)} m`), ''],
+    ['Velocidade', passes.map((p) => `${p.flightSpeedMs.toFixed(1)} m/s`), ''],
+    ['Intervalo', passes.map((p) => `${p.intervalS}s`), ''],
+    ['Sobr. ef. F/L', passes.map((p) => `${p.effectiveFrontOverlapPct.toFixed(0)}/${state.params.sideOverlapPct}%`), ''],
+    ['Fotos', photos.map((n) => (n > 0 ? String(n) : '--')), totalPhotos > 0 ? String(totalPhotos) : '--'],
+    ['Dataset', photos.map((n) => formatMb(n * mbPerPhoto)), formatMb(totalPhotos * mbPerPhoto)]
+  ];
+
+  dual.innerHTML = `
+    <table class="dual-table">
+      <thead><tr><th scope="col"><span class="sr-only">Metrica</span></th><th scope="col">Grade 1</th><th scope="col">Grade 2</th><th scope="col">Total</th></tr></thead>
+      <tbody>
+        ${rows.map(([label, vals, total]) => `<tr><th scope="row">${escapeHtml(label)}</th><td>${escapeHtml(vals[0])}</td><td>${escapeHtml(vals[1])}</td><td>${escapeHtml(total)}</td></tr>`).join('')}
+      </tbody>
+    </table>
+    <p class="muted-note">GSD obliqua: nadir / centro da foto. Velocidade da obliqua limitada pelo GSD nadir (anti-blur).</p>
+  `;
+}
+
 function renderAlerts() {
   const container = $('alerts-container');
   if (!container) return;
 
   const alerts = [];
 
-  if (state.photogrammetry && Array.isArray(state.photogrammetry.alerts)) {
-    alerts.push(...state.photogrammetry.alerts);
+  [state.photogrammetry, isDoubleGrid() ? state.photogrammetry2 : null].forEach((p, i) => {
+    if (!p || !Array.isArray(p.alerts)) return;
+    p.alerts.forEach((alert) => {
+      const message = isDoubleGrid() ? `Grade ${i + 1}: ${alert.message}` : alert.message;
+      if (!alerts.some((a) => a.message.endsWith(alert.message))) alerts.push({ ...alert, message });
+    });
+  });
+
+  if (isDoubleGrid() && state.rawRoute && Array.isArray(state.rawRoute.passes)) {
+    const maxExt = Math.max(0, ...state.rawRoute.passes.map((p) => Number(p.extensionM) || 0));
+    if (maxExt > 50) {
+      alerts.push({
+        level: 'warning',
+        code: 'OBLIQUE_EXTENSION',
+        message: `Extensao de borda da obliqua de ${maxExt.toFixed(0)} m (> 50 m): a rota sai bem alem do poligono. Confira obstaculos e espaco aereo ou reduza altitude/angulo.`
+      });
+    }
+  }
+
+  if (state.splitResult && Array.isArray(state.splitResult.warnings) &&
+      state.splitResult.warnings.includes('BATTERY_PASS_BOUNDARY_NOT_RESPECTED')) {
+    alerts.push({
+      level: 'warning',
+      code: 'BATTERY_PASS_BOUNDARY_NOT_RESPECTED',
+      message: 'Corte de bateria nao respeita a fronteira G1/G2 (respeitar custaria uma bateria a mais). Uma bateria troca o gimbal no meio do voo.'
+    });
+  }
+
+  if (state.reliefStatus === 'success' && state.reliefResult && state.reliefResult.alert) {
+    alerts.push(state.reliefResult.alert);
   }
 
   if (
@@ -521,8 +714,16 @@ function renderAlerts() {
     alerts.push(...state.elevationResult.alerts);
   }
 
+  // Estado da verificacao de relevo na direcao da camera (D11): loading / error (sucesso vira alerta acima)
+  let reliefHtml = '';
+  if (state.reliefStatus === 'loading') {
+    reliefHtml = '<p class="muted-note"><span class="spinner" aria-hidden="true"></span> Verificando relevo na direcao da camera...</p>';
+  } else if (state.reliefStatus === 'error') {
+    reliefHtml = `<div class="alert-card alert-warning">Nao foi possivel verificar o relevo na direcao da camera (${escapeHtml(state.reliefError || 'erro de rede')}). <button type="button" class="btn-link" data-relief-retry>Tentar novamente</button></div>`;
+  }
+
   if (alerts.length === 0) {
-    container.innerHTML = '<p class="muted-note">Nenhum alerta ativo.</p>';
+    container.innerHTML = reliefHtml || '<p class="muted-note">Nenhum alerta ativo.</p>';
     return;
   }
 
@@ -531,7 +732,7 @@ function renderAlerts() {
       const cls = alert.level === 'danger' ? 'alert-card alert-danger' : 'alert-card alert-warning';
       return `<div class="${cls}">${escapeHtml(alert.message)}</div>`;
     })
-    .join('');
+    .join('') + reliefHtml;
 }
 
 function renderTelemetryAndParts() {
@@ -549,13 +750,7 @@ function renderTelemetryAndParts() {
   const storageEl = $('readout-storage');
   if (storageEl) {
     const photos = state.splitResult ? state.splitResult.totals.estimatedPhotos : 0;
-    const drone = getActiveDrone();
-    // shortcut: ~0.5 MB por megapixel em JPEG DJI; trocar por tamanho medido por drone se houver dados reais
-    const mbPerPhoto = drone ? (drone.image_width_px * drone.image_height_px / 1e6) * 0.5 : 6;
-    const totalMb = photos * mbPerPhoto;
-    storageEl.textContent = photos > 0
-      ? (totalMb >= 1024 ? `~${(totalMb / 1024).toFixed(1)} GB` : `~${Math.round(totalMb)} MB`)
-      : '--';
+    storageEl.textContent = photos > 0 ? formatMb(photos * getAvgPhotoMb(getActiveDrone())) : '--';
   }
 
   if (!state.splitResult || state.splitResult.parts.length === 0) {
@@ -579,6 +774,24 @@ function renderTelemetryAndParts() {
     partsList.innerHTML = state.splitResult.parts
       .map((part) => {
         const safeColor = escapeHtml(part.color || '#00d992');
+        if (part.mark) {
+          // Formato missao unica: bateria = trecho entre marcadores de retomada
+          const fileText = state.plan && state.plan.files.length > 1 ? `Arq. ${part.mark.fileIndex + 1}, ` : '';
+          const midLine = (part.mark.warnings || []).includes('RESUME_MID_LINE') ? ' (meio da linha)' : '';
+          return `
+          <div class="part-card" style="border-left-color: ${safeColor};">
+            <div class="part-card-header">
+              <span>${escapeHtml(part.label)}</span>
+              <span class="mono">${part.batteryUsagePct.toFixed(0)}% bat</span>
+            </div>
+            <div class="part-card-meta">
+              <span>Inicia em ${escapeHtml(fileText)}WP ${part.mark.resumeRcNumber}${midLine}</span>
+              <span>${formatDuration(part.durationMin)}</span>
+              <span>Gimbal ${escapeHtml(part.pitchText)}</span>
+            </div>
+          </div>
+        `;
+        }
         return `
           <div class="part-card" style="border-left-color: ${safeColor};">
             <div class="part-card-header">
@@ -660,6 +873,8 @@ function renderProfileChartUI() {
     state.profileChartHandle = renderElevationProfile(chartContainer, state.elevationResult.waypoints, {
       minClearanceWarningM: 20,
       height: 170,
+      shadePassIndex: isDoubleGrid() ? 2 : null,
+      flaggedIndexes: new Set(state.reliefResult ? state.reliefResult.flaggedWaypointIndexes : []),
       onHoverPoint: (pt) => {
         if (state.mapController) {
           state.mapController.setHoverMarker(pt);
@@ -670,9 +885,122 @@ function renderProfileChartUI() {
 }
 
 function getActiveWaypoints() {
-  return state.elevationResult && state.elevationResult.waypoints.length >= 2
-    ? state.elevationResult.waypoints
-    : (state.rawRoute ? state.rawRoute.waypoints : []);
+  if (!(state.elevationResult && state.elevationResult.waypoints.length >= 2)) {
+    return state.rawRoute ? state.rawRoute.waypoints : [];
+  }
+  // Waypoints com relevo podem vir de um calculo anterior: reaplica velocidade/intervalo atuais por grade
+  if (!isDoubleGrid() || !state.photogrammetry2) return state.elevationResult.waypoints;
+  const byPass = { 1: state.photogrammetry, 2: state.photogrammetry2 };
+  return state.elevationResult.waypoints.map((wp) => {
+    const p = byPass[wp.passIndex];
+    return p ? { ...wp, speedMs: p.flightSpeedMs, intervalS: p.intervalS } : wp;
+  });
+}
+
+function splitOptions(p1 = state.photogrammetry, p2 = state.photogrammetry2) {
+  const fastest = Math.max(p1.flightSpeedMs, p2 ? p2.flightSpeedMs : 0);
+  return {
+    flightSpeedMs: p1.flightSpeedMs,
+    transitionSpeedMs: Math.max(fastest, 9.0),
+    intervalS: p1.intervalS,
+    altitudeAglM: state.params.altitudeM,
+    gimbalPitchDeg: state.params.gimbalPitchDeg,
+    reserveRatio: Math.max(0.05, Math.min(0.5, state.params.batteryReservePct / 100)),
+    maxWaypointsPerPart: Math.max(10, Math.min(500, Math.round(state.params.maxWaypointsPerPart)))
+  };
+}
+
+function pitchSummary(wps) {
+  const pitches = [...new Set(wps.map((wp) => Math.round(wp.gimbalPitchDeg ?? state.params.gimbalPitchDeg)))];
+  return pitches.join(' / ');
+}
+
+/** Indice global do waypoint de inicio de cada bateria do plano de missao unica. */
+function batteryStartIndexes(plan) {
+  return plan.batteryMarks.map((m) => plan.files[m.fileIndex].globalStartIndex + m.resumeRcNumber - 1);
+}
+
+/** Baterias do plano "missao unica" como partes desenhaveis (cor = bateria); trecho vai ate o inicio da proxima. */
+function batteryPartsFromPlan(plan) {
+  const starts = batteryStartIndexes(plan);
+  const last = plan.waypoints.length - 1;
+  return plan.batteryMarks.map((mark, i) => {
+    const a = starts[i];
+    const b = i + 1 < starts.length ? starts[i + 1] : last;
+    const wps = plan.waypoints.slice(a, Math.max(a + 1, b) + 1);
+    return {
+      partIndex: mark.batteryIndex,
+      label: mark.label,
+      color: BATTERY_PALETTE[i % BATTERY_PALETTE.length],
+      waypoints: wps,
+      durationMin: mark.estDurationS / 60,
+      batteryUsagePct: (mark.estDurationS / plan.context.usableTimeS) * 100,
+      pitchText: pitchSummary(wps),
+      mark
+    };
+  });
+}
+
+/** Divisao conforme o formato de exportacao: plano de retomada (missao unica) ou uma missao por bateria. */
+function computeSplit(waypoints, takeoff, drone, opts, format = state.params.exportFormat) {
+  if (format === 'per_battery') {
+    return { plan: null, split: splitMissionByBattery(waypoints, takeoff, drone, opts) };
+  }
+  const plan = planSingleMission(waypoints, takeoff, drone, opts);
+  return { plan, split: { parts: batteryPartsFromPlan(plan), totals: plan.totals, warnings: plan.warnings } };
+}
+
+/** Arquivos KMZ exportados: plan.files (missao unica) ou partes por bateria. */
+function getExportParts() {
+  if (state.plan) return state.plan.files;
+  return state.splitResult ? state.splitResult.parts : [];
+}
+
+function renderRouteOnMap(takeoff) {
+  if (!state.mapController) return;
+  const files = getExportParts();
+  // Numero RC 2 (1-based, por arquivo) no inicio de cada linha
+  const rcLabels = files.flatMap((file) => file.waypoints
+    .map((wp, idx) => ({ wp, idx }))
+    .filter(({ wp }) => wp.role === 'line_start' || wp.role === 'resume_point')
+    .map(({ wp, idx }) => ({
+      lat: wp.lat,
+      lon: wp.lon,
+      text: toRcNumber(idx),
+      passIndex: wp.passIndex ?? 1,
+      isResume: wp.role === 'resume_point'
+    })));
+
+  const batteryMarkers = [];
+  if (state.plan) {
+    const starts = batteryStartIndexes(state.plan);
+    state.plan.batteryMarks.forEach((mark, i) => {
+      if (mark.batteryIndex === 1) return;
+      const wp = state.plan.waypoints[starts[i]];
+      const fileText = state.plan.files.length > 1 ? ` (arq. ${mark.fileIndex + 1})` : '';
+      const midLine = (mark.warnings || []).includes('RESUME_MID_LINE')
+        ? ' Linha maior que uma bateria: retomada no meio da linha.'
+        : '';
+      batteryMarkers.push({
+        lat: wp.lat,
+        lon: wp.lon,
+        color: BATTERY_PALETTE[i % BATTERY_PALETTE.length],
+        index: mark.batteryIndex,
+        label: `Bat. ${mark.batteryIndex} -> WP ${mark.resumeRcNumber}`,
+        title: `Troque a bateria e retome no WP ${mark.resumeRcNumber}${fileText}. Gimbal esperado ${mark.expectedGimbalPitchDeg}.${midLine}`
+      });
+    });
+  }
+
+  state.mapController.renderMissionParts(state.splitResult.parts, {
+    takeoffPoint: takeoff,
+    route: isDoubleGrid() ? state.rawRoute : null,
+    rcLabels,
+    batteryMarkers
+  });
+
+  const legend = $('map-pass-legend');
+  if (legend) legend.hidden = !isDoubleGrid();
 }
 
 function recomputeSplitAndRenderMap() {
@@ -681,6 +1009,7 @@ function recomputeSplitAndRenderMap() {
 
   if (!activeWaypoints || activeWaypoints.length < 2) {
     state.splitResult = null;
+    state.plan = null;
     if (state.mapController) state.mapController.clearMissionParts();
     renderTelemetryAndParts();
     renderAlerts();
@@ -688,21 +1017,64 @@ function recomputeSplitAndRenderMap() {
   }
 
   const takeoff = state.takeoffPoint || suggestTakeoffPoint(activeWaypoints);
-  state.splitResult = splitMissionByBattery(activeWaypoints, takeoff, drone, {
-    flightSpeedMs: state.photogrammetry.flightSpeedMs,
-    transitionSpeedMs: Math.max(state.photogrammetry.flightSpeedMs, 9.0),
-    intervalS: state.photogrammetry.intervalS,
-    altitudeAglM: state.params.altitudeM,
-    reserveRatio: Math.max(0.05, Math.min(0.5, state.params.batteryReservePct / 100)),
-    maxWaypointsPerPart: Math.max(10, Math.min(500, Math.round(state.params.maxWaypointsPerPart)))
-  });
+  const { plan, split } = computeSplit(activeWaypoints, takeoff, drone, splitOptions());
+  state.plan = plan;
+  state.splitResult = split;
 
-  if (state.mapController) {
-    state.mapController.renderMissionParts(state.splitResult.parts, { takeoffPoint: takeoff });
-  }
-
+  renderRouteOnMap(takeoff);
   renderTelemetryAndParts();
   renderAlerts();
+  renderDualReadout(); // fotos/dataset por grade acompanham o total do planejador (inclusive apos o relevo)
+}
+
+function cancelReliefCheck() {
+  if (state.reliefAbortController) {
+    state.reliefAbortController.abort();
+    state.reliefAbortController = null;
+  }
+  state.reliefResult = null;
+  state.reliefStatus = 'idle';
+  state.reliefError = null;
+}
+
+/** D11: compara o terreno no ponto de mira de cada waypoint obliquo com o terreno sob o drone. */
+async function runReliefCheck() {
+  cancelReliefCheck();
+  const wps = state.elevationResult ? state.elevationResult.waypoints : null;
+  const lookPoints = hasOblique() && wps ? computeLookPoints(wps, state.params.altitudeM) : [];
+  if (lookPoints.length === 0) {
+    renderAlerts();
+    return;
+  }
+
+  const controller = new AbortController();
+  state.reliefAbortController = controller;
+  state.reliefStatus = 'loading';
+  renderAlerts();
+
+  try {
+    const response = await fetchElevations(
+      lookPoints.map((pt) => ({ lat: pt.lookLat, lon: pt.lookLon })),
+      { zoom: 12, signal: controller.signal }
+    );
+    if (controller.signal.aborted) return;
+    state.reliefResult = evaluateObliqueRelief(
+      lookPoints.map((pt, i) => ({
+        index: pt.index,
+        droneGroundM: wps[pt.index].groundElevationM,
+        lookGroundM: response.elevations[i]
+      })),
+      state.params.altitudeM
+    );
+    state.reliefStatus = 'success';
+  } catch (err) {
+    if (controller.signal.aborted) return;
+    state.reliefStatus = 'error';
+    state.reliefError = err && err.message ? err.message : 'erro de rede';
+  }
+  state.reliefAbortController = null;
+  renderAlerts();
+  renderProfileChartUI();
 }
 
 function cancelPendingElevation() {
@@ -781,51 +1153,117 @@ async function runElevationUpdate() {
     syncTakeoffInfoUI();
     renderProfileChartUI();
     recomputeSplitAndRenderMap();
+    runReliefCheck();
   } catch (err) {
     if (controller.signal.aborted) return;
     state.elevationStatus = 'error';
     state.elevationError = err && err.message ? err.message : 'Erro ao consultar elevacao.';
     state.elevationResult = null;
+    cancelReliefCheck();
     renderElevationStatusUI();
     renderProfileChartUI();
     recomputeSplitAndRenderMap();
   }
 }
 
-function recomputeMission({ fetchElevation = true } = {}) {
-  const drone = getActiveDrone();
-  state.photogrammetry = calculatePhotogrammetry(drone, {
+function photogrammetryParams(gimbalPitchDeg = -90) {
+  return {
     altitudeM: state.params.altitudeM,
     frontOverlapPct: state.params.frontOverlapPct,
     sideOverlapPct: state.params.sideOverlapPct,
     maxSpeedMs: state.params.maxSpeedMs,
     intervalMode: state.params.intervalMode,
     shutterDenominator: state.params.shutterDenominator,
-    limitToBlurFree: state.params.limitToBlurFree
+    limitToBlurFree: state.params.limitToBlurFree,
+    gimbalPitchDeg
+  };
+}
+
+/** Motor fotogrametrico por grade (D6): G1 nadir no Hibrido/Cruzado, G2 obliqua exceto no Cruzado. */
+function computePassPhotogrammetry(missionType, profile) {
+  const drone = getActiveDrone();
+  if (missionType !== 'double_grid') {
+    return { p1: calculatePhotogrammetry(drone, photogrammetryParams()), p2: null };
+  }
+  const pitch = clampObliquePitch(state.params.obliquePitchDeg);
+  return {
+    p1: calculatePhotogrammetry(drone, photogrammetryParams(profile === 'full_oblique' ? pitch : -90)),
+    p2: calculatePhotogrammetry(drone, photogrammetryParams(profile === 'cross_nadir' ? -90 : pitch))
+  };
+}
+
+function generateRoute(missionType, profile, p1, p2) {
+  const area = state.areaGeoJson;
+  const geomType = area.geometry && area.geometry.type;
+  const common = {
+    overshootM: state.params.overshootM,
+    reverseDirection: state.params.reverseDirection,
+    straightenFlightPath: state.params.straightenFlightPath
+  };
+
+  if (missionType === 'corridor' || geomType === 'LineString') {
+    return generateCorridor(area, {
+      ...common,
+      corridorWidthM: state.params.corridorWidthM,
+      lineSpacingM: p1.lineSpacingM
+    });
+  }
+  if (missionType === 'double_grid') {
+    const passOf = (p) => ({ lineSpacingM: p.lineSpacingM, speedMs: p.flightSpeedMs, intervalS: p.intervalS });
+    return generateDoubleGrid(area, {
+      ...common,
+      angleDeg: state.params.rotationDeg,
+      profile,
+      obliquePitchDeg: clampObliquePitch(state.params.obliquePitchDeg),
+      coverOuterFacades: state.params.coverOuterFacades !== false,
+      altitudeM: state.params.altitudeM,
+      lineSpacingM: p1.lineSpacingM,
+      pass1: passOf(p1),
+      pass2: passOf(p2)
+    });
+  }
+  return generateSimpleGrid(area, {
+    ...common,
+    angleDeg: state.params.rotationDeg,
+    lineSpacingM: p1.lineSpacingM
   });
+}
+
+function recomputeMission({ fetchElevation = true } = {}) {
+  const { p1, p2 } = computePassPhotogrammetry(state.missionType, state.params.doubleGridProfile);
+  state.photogrammetry = p1;
+  state.photogrammetry2 = p2;
 
   renderPhotogrammetryReadout();
+  syncProfileUI();
 
   if (!state.areaGeoJson) {
     cancelPendingElevation();
+    cancelReliefCheck();
     state.rawRoute = null;
     state.elevationResult = null;
     state.elevationStatus = 'idle';
     state.splitResult = null;
+    state.plan = null;
     state.areaSqm = 0;
     if (state.mapController) {
       state.mapController.clearMissionParts();
       state.mapController.setHoverMarker(null);
     }
+    const legend = $('map-pass-legend');
+    if (legend) legend.hidden = true;
     renderElevationStatusUI();
     renderProfileChartUI();
     renderTelemetryAndParts();
     renderAlerts();
+    renderDualReadout();
+    scheduleProfileCompare();
     return;
   }
 
   if (fetchElevation) {
     cancelPendingElevation();
+    cancelReliefCheck();
     state.elevationResult = null;
     state.elevationStatus = 'idle';
     renderElevationStatusUI();
@@ -833,42 +1271,19 @@ function recomputeMission({ fetchElevation = true } = {}) {
   }
 
   try {
+    state.rawRoute = generateRoute(state.missionType, state.params.doubleGridProfile, p1, p2);
     const geomType = state.areaGeoJson.geometry && state.areaGeoJson.geometry.type;
-
-    if (state.missionType === 'corridor' || geomType === 'LineString') {
-      state.rawRoute = generateCorridor(state.areaGeoJson, {
-        corridorWidthM: state.params.corridorWidthM,
-        lineSpacingM: state.photogrammetry.lineSpacingM,
-        overshootM: state.params.overshootM,
-        reverseDirection: state.params.reverseDirection,
-        straightenFlightPath: state.params.straightenFlightPath
-      });
-      state.areaSqm = state.rawRoute.stats.mappingDistanceM * state.photogrammetry.lineSpacingM;
-    } else if (state.missionType === 'double_grid') {
-      state.rawRoute = generateDoubleGrid(state.areaGeoJson, {
-        lineSpacingM: state.photogrammetry.lineSpacingM,
-        angleDeg: state.params.rotationDeg,
-        overshootM: state.params.overshootM,
-        reverseDirection: state.params.reverseDirection,
-        straightenFlightPath: state.params.straightenFlightPath
-      });
-      state.areaSqm = computeAreaSqm(state.areaGeoJson);
-    } else {
-      state.rawRoute = generateSimpleGrid(state.areaGeoJson, {
-        lineSpacingM: state.photogrammetry.lineSpacingM,
-        angleDeg: state.params.rotationDeg,
-        overshootM: state.params.overshootM,
-        reverseDirection: state.params.reverseDirection,
-        straightenFlightPath: state.params.straightenFlightPath
-      });
-      state.areaSqm = computeAreaSqm(state.areaGeoJson);
-    }
+    state.areaSqm = state.missionType === 'corridor' || geomType === 'LineString'
+      ? state.rawRoute.stats.mappingDistanceM * p1.lineSpacingM
+      : computeAreaSqm(state.areaGeoJson);
   } catch (err) {
     state.rawRoute = null;
     state.splitResult = null;
+    state.plan = null;
     showToast(err.message || 'Erro ao gerar geometria da missao.', 'danger');
     renderTelemetryAndParts();
     renderAlerts();
+    renderDualReadout();
     return;
   }
 
@@ -888,10 +1303,67 @@ function recomputeMission({ fetchElevation = true } = {}) {
 
   syncTakeoffInfoUI();
   recomputeSplitAndRenderMap();
+  renderDualReadout();
+  scheduleProfileCompare();
 
   if (fetchElevation) {
     scheduleElevationUpdate();
   }
+}
+
+// ============================================================================
+// Comparar perfis (D10): roda o motor puro para cada perfil, sem relevo
+// ============================================================================
+
+function scheduleProfileCompare() {
+  const details = $('profile-compare');
+  if (!details || !details.open || !isDoubleGrid()) return;
+  if (state.compareTimer) clearTimeout(state.compareTimer);
+  state.compareTimer = window.setTimeout(() => {
+    state.compareTimer = null;
+    renderProfileCompare();
+  }, 250);
+}
+
+function renderProfileCompare() {
+  const body = $('profile-compare-body');
+  if (!body) return;
+  if (!state.areaGeoJson || state.missionType === 'corridor') {
+    body.innerHTML = '<p class="muted-note">Desenhe uma area para comparar.</p>';
+    return;
+  }
+
+  const drone = getActiveDrone();
+  const mbPerPhoto = getAvgPhotoMb(drone);
+  const active = isDoubleGrid() ? state.params.doubleGridProfile : 'grid';
+  const rows = ['grid', 'hybrid', 'cross_nadir', 'full_oblique'].map((key) => {
+    try {
+      const type = key === 'grid' ? 'grid' : 'double_grid';
+      const { p1, p2 } = computePassPhotogrammetry(type, key);
+      const route = generateRoute(type, key, p1, p2);
+      if (route.waypoints.length < 2) throw new Error('rota vazia');
+      const takeoff = state.takeoffPoint || suggestTakeoffPoint(route.waypoints);
+      const { split } = computeSplit(route.waypoints, takeoff, drone, splitOptions(p1, p2));
+      const t = split.totals;
+      return { key, photos: t.estimatedPhotos, mb: t.estimatedPhotos * mbPerPhoto, durationMin: t.durationMin, batteries: t.batteryCount };
+    } catch (_err) {
+      return { key, error: true };
+    }
+  });
+
+  body.innerHTML = `
+    <div class="compare-row compare-head" aria-hidden="true">
+      <span>Perfil</span><span>Fotos</span><span>Dataset</span><span>Tempo</span><span>Bat.</span>
+    </div>
+    ${rows.map((r) => `
+      <button type="button" class="compare-row${r.key === active ? ' is-active' : ''}" data-compare-profile="${r.key}" aria-pressed="${r.key === active}">
+        <span>${PROFILE_LABELS[r.key]}</span>
+        ${r.error
+          ? '<span>--</span><span>--</span><span>--</span><span>--</span>'
+          : `<span>${r.photos}</span><span>${formatMb(r.mb)}</span><span>${formatDuration(r.durationMin)}</span><span>${r.batteries}</span>`}
+      </button>`).join('')}
+    <p class="muted-note">Estimativa sem relevo; clique numa linha para usar o perfil.</p>
+  `;
 }
 
 function triggerBlobDownload(blob, filename) {
@@ -919,7 +1391,8 @@ function buildExportConfig(fileSlug) {
     gimbalPitchDeg: state.params.gimbalPitchDeg,
     intervalS: state.photogrammetry ? state.photogrammetry.intervalS : 3,
     triggerMode: state.params.triggerMode,
-    straightenFlightPath: state.params.straightenFlightPath
+    straightenFlightPath: state.params.straightenFlightPath,
+    exportFormat: state.params.exportFormat === 'per_battery' ? 'per_battery' : 'single'
   };
 }
 
@@ -939,7 +1412,31 @@ function validateBeforeExport() {
   return null;
 }
 
-function populateExportModal() {
+function activeDroneValidation() {
+  return state.validations.find((v) => v.drone_key === state.droneKey &&
+    Number(v.logic_version) === GIMBAL_YAW_LOGIC_VERSION) || null;
+}
+
+/** Aviso amarelo (D7c) quando o drone nao tem selo para a logica atual. Nunca bloqueia a exportacao. */
+function renderExportSealWarning() {
+  const box = $('export-seal-warning');
+  if (!box) return;
+  if (!hasOblique() || (state.validationsStatus === 'success' && activeDroneValidation())) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  if (state.validationsStatus === 'loading' || state.validationsStatus === 'idle') {
+    box.textContent = 'Verificando selo "Validado em campo" deste drone...';
+  } else if (state.validationsStatus === 'error') {
+    box.textContent = 'Nao foi possivel verificar o selo "Validado em campo". A exportacao segue liberada; voe a missao de validacao se tiver duvida.';
+  } else {
+    box.textContent = `${getActiveDrone().name} ainda nao foi validado em campo para a logica de gimbal/yaw v${GIMBAL_YAW_LOGIC_VERSION}. ` +
+      'Voe primeiro a missao de validacao (00-validacao.kmz), confira gimbal e yaw e marque "Validei em campo". A exportacao segue liberada.';
+  }
+}
+
+function populateExportModal({ keepFilename = false } = {}) {
   const filenameInput = $('export-filename-input');
   const summaryGrid = $('export-summary-metrics');
   const manualBanner = $('export-manual-trigger-banner');
@@ -947,10 +1444,24 @@ function populateExportModal() {
   const validationBox = $('export-validation-error');
   const partsContainer = $('export-parts-list');
   const downloadAllBtn = $('btn-export-download-all');
+  const isSingle = state.params.exportFormat !== 'per_battery';
 
-  if (filenameInput) {
+  if (filenameInput && !keepFilename) {
     filenameInput.value = slugifyMissionName(state.missionName);
   }
+
+  document.querySelectorAll('#export-format-field input[name="export-format"]').forEach((radio) => {
+    radio.checked = radio.value === (isSingle ? 'single' : 'per_battery');
+  });
+
+  const validationRow = $('export-include-validation-row');
+  const validationCheckbox = $('export-include-validation');
+  if (validationRow) validationRow.hidden = !isDoubleGrid();
+  if (validationCheckbox) validationCheckbox.checked = includeValidationMission();
+  renderExportSealWarning();
+
+  const partsTitle = $('export-parts-title');
+  if (partsTitle) partsTitle.textContent = isSingle ? 'Arquivos KMZ (limite de WP por arquivo)' : 'Partes geradas (uma por bateria)';
 
   const validationError = validateBeforeExport();
   if (validationBox) {
@@ -965,6 +1476,9 @@ function populateExportModal() {
     manualInterval.textContent = `${state.photogrammetry.intervalS}s`;
   }
 
+  const sheetBtn = $('btn-open-flight-sheet');
+  if (sheetBtn) sheetBtn.disabled = Boolean(validationError);
+
   if (validationError) {
     if (summaryGrid) summaryGrid.innerHTML = '';
     if (partsContainer) partsContainer.innerHTML = '';
@@ -972,36 +1486,220 @@ function populateExportModal() {
     return;
   }
 
-  const { parts, totals } = state.splitResult;
+  const { totals } = state.splitResult;
+  const files = getExportParts();
   if (summaryGrid) {
     summaryGrid.innerHTML = `
-      <div class="readout-cell"><span class="readout-label">Partes</span><strong>${parts.length}</strong></div>
+      <div class="readout-cell"><span class="readout-label">Baterias</span><strong>${totals.batteryCount}</strong></div>
+      <div class="readout-cell"><span class="readout-label">Arquivos</span><strong>${files.length}</strong></div>
       <div class="readout-cell"><span class="readout-label">Duracao</span><strong>${formatDuration(totals.durationMin)}</strong></div>
-      <div class="readout-cell"><span class="readout-label">Waypoints</span><strong>${totals.waypointCount}</strong></div>
+      <div class="readout-cell"><span class="readout-label">Waypoints</span><strong>${getActiveWaypoints().length}</strong></div>
       <div class="readout-cell"><span class="readout-label">Fotos Est.</span><strong>${totals.estimatedPhotos}</strong></div>
     `;
   }
 
   if (partsContainer) {
-    partsContainer.innerHTML = parts
+    partsContainer.innerHTML = files
       .map((part, idx) => `
         <div class="part-card" style="border-left-color: ${escapeHtml(part.color || '#00d992')};">
           <div class="part-card-header">
-            <span>${escapeHtml(part.label)} (${part.waypointCount} wps / ${formatDuration(part.durationMin)})</span>
+            <span>${escapeHtml(part.label)} (${part.waypoints.length} wps / ${formatDuration(part.durationMin)})</span>
             <button type="button" class="btn btn-secondary btn-xs" data-export-part-index="${idx}">
               Baixar .kmz
             </button>
           </div>
+          ${part.endsInFlight ? `<div class="part-card-meta sheet-note">${escapeHtml(endsInFlightText(idx))}</div>` : ''}
         </div>
       `)
       .join('');
   }
 
   if (downloadAllBtn) {
+    const count = files.length + (isDoubleGrid() && includeValidationMission() ? 1 : 0);
     downloadAllBtn.disabled = false;
-    downloadAllBtn.textContent = parts.length > 1
-      ? `Baixar ZIP (${parts.length} partes)`
-      : 'Baixar KMZ';
+    downloadAllBtn.textContent = count > 1 ? `Baixar ZIP (${count} arquivos)` : 'Baixar KMZ';
+  }
+}
+
+// ============================================================================
+// Ficha de voo (D9): tabela por bateria + calculadora de retomada, imprimivel
+// ============================================================================
+
+/** Arquivo que termina no meio da bateria (finishAction noAction): o drone paira e o piloto troca o arquivo. */
+function endsInFlightText(fileIndex) {
+  return `Fim do arquivo ${fileIndex + 1}: o drone paira no ultimo WP. Carregue o arquivo ${fileIndex + 2} e inicie no WP 1.`;
+}
+
+function locateRc(files, globalIdx) {
+  const fi = files.findIndex((f) => globalIdx >= f.globalStartIndex && globalIdx <= f.globalEndIndex);
+  return fi < 0 ? null : { fileIndex: fi, rc: toRcNumber(globalIdx - files[fi].globalStartIndex) };
+}
+
+function passText(passIndexes) {
+  return (passIndexes || [1]).map((p) => `G${p}`).join(' + ');
+}
+
+function populateFlightSheet() {
+  const rowsEl = $('flight-sheet-rows');
+  const meta = $('flight-sheet-meta');
+  const calc = $('resume-calculator');
+  const unavailable = $('resume-unavailable');
+  if (!rowsEl || !state.splitResult) return;
+
+  const drone = getActiveDrone();
+  const totals = state.splitResult.totals;
+  const profileText = isDoubleGrid() ? `Dupla 3D ${PROFILE_LABELS[state.params.doubleGridProfile]}` : (state.missionType === 'corridor' ? 'Corredor' : 'Grade Simples');
+  const formatText = state.plan ? 'Missao unica + plano de retomada' : 'Uma missao por bateria';
+  if (meta) {
+    meta.textContent = `${state.missionName} | ${drone.name} | ${profileText} | ${formatText} | ` +
+      `${totals.batteryCount} bateria(s), ${formatDuration(totals.durationMin)} | numeracao = RC 2 (1-based, por arquivo)`;
+  }
+
+  let rows = [];
+  if (state.plan) {
+    const { files, batteryMarks } = state.plan;
+    const starts = batteryStartIndexes(state.plan);
+    rows = batteryMarks.map((mark, i) => {
+      const endGlobal = i + 1 < starts.length ? starts[i + 1] - 1 : state.plan.waypoints.length - 1;
+      const end = locateRc(files, Math.max(starts[i], endGlobal));
+      const endText = end && end.fileIndex !== mark.fileIndex ? `${end.rc} (arq. ${end.fileIndex + 1})` : (end ? end.rc : '--');
+      const wps = state.plan.waypoints.slice(starts[i], Math.max(starts[i], endGlobal) + 1);
+      const startWp = state.plan.waypoints[starts[i]];
+      const midLine = (startWp && startWp.role === 'resume_point') || (mark.warnings || []).includes('RESUME_MID_LINE');
+      const startText = i === 0
+        ? String(mark.resumeRcNumber)
+        : `retomar no WP ${mark.resumeRcNumber}${midLine ? ' (meio da linha, disparo reinicia)' : ''}`;
+      return [mark.batteryIndex, files.length > 1 ? `Arq. ${mark.fileIndex + 1}` : 'Unico',
+        `${startText} -> ${endText}`, passText(mark.passIndexes), pitchSummary(wps),
+        formatDuration(mark.estDurationS / 60)];
+    });
+  } else {
+    rows = state.splitResult.parts.map((part) => [part.partIndex, `Parte ${part.partIndex}`,
+      `1 -> ${toRcNumber(part.waypoints.length - 1)}`, passText(part.passIndexes), pitchSummary(part.waypoints),
+      formatDuration(part.durationMin)]);
+  }
+  rowsEl.innerHTML = rows.map((cells) => `<tr>${cells.map((c) => `<td>${escapeHtml(c)}</td>`).join('')}</tr>`).join('') +
+    getExportParts()
+      .map((file, i) => (file.endsInFlight ? `<tr><td colspan="6" class="sheet-note">${escapeHtml(endsInFlightText(i))}</td></tr>` : ''))
+      .join('');
+
+  if (calc) calc.hidden = !state.plan;
+  if (unavailable) unavailable.hidden = Boolean(state.plan);
+  const select = $('resume-file-select');
+  if (state.plan && select) {
+    select.innerHTML = state.plan.files
+      .map((f, i) => `<option value="${i}">Arquivo ${i + 1} (WP 1 a ${f.waypoints.length})</option>`)
+      .join('');
+    const lastInput = $('resume-last-wp');
+    if (lastInput) lastInput.value = '';
+    updateResumeResult();
+  }
+}
+
+function updateResumeResult() {
+  const out = $('resume-result');
+  const select = $('resume-file-select');
+  const lastInput = $('resume-last-wp');
+  if (!out || !state.plan || !select || !lastInput) return;
+  const raw = lastInput.value.trim();
+  if (!raw) {
+    out.textContent = 'Informe o ultimo WP concluido (numero mostrado no RC 2).';
+    return;
+  }
+  const fileIndex = Number(select.value) || 0;
+  try {
+    const r = resumeFromWaypoint(state.plan, fileIndex, Number(raw));
+    if (r.resumeRcNumber === null) {
+      out.textContent = 'Missao concluida: nada a retomar.';
+      return;
+    }
+    const fileText = r.fileIndex !== fileIndex ? ` do arquivo ${r.fileIndex + 1}` : '';
+    out.textContent = `Retomar no WP ${r.resumeRcNumber}${fileText} | tempo restante ${formatDuration(r.remainingDurationS / 60)} | ` +
+      `${r.remainingBatteries} bateria(s) restante(s)`;
+  } catch (_err) {
+    const file = state.plan.files[fileIndex];
+    out.textContent = `WP fora do arquivo (1 a ${file ? file.waypoints.length : '?'}).`;
+  }
+}
+
+// ============================================================================
+// Selo "Validado em campo" por drone (D7c): 4 estados, nunca bloqueia
+// ============================================================================
+
+async function loadDroneValidations() {
+  if (!state.supabaseClient || !state.session || !state.session.user) {
+    state.validationsStatus = 'error';
+    renderDroneValidationSeal();
+    return;
+  }
+  state.validationsStatus = 'loading';
+  renderDroneValidationSeal();
+  try {
+    state.validations = await listDroneValidations(state.supabaseClient, state.session.user.id);
+    state.validationsStatus = 'success';
+  } catch (_err) {
+    state.validations = [];
+    state.validationsStatus = 'error';
+  }
+  renderDroneValidationSeal();
+}
+
+function renderDroneValidationSeal() {
+  const seal = $('drone-validation-seal');
+  const retry = $('btn-drone-validation-retry');
+  if (retry) retry.hidden = state.validationsStatus !== 'error';
+  renderExportSealWarning();
+  if (!seal) return;
+  seal.classList.remove('is-valid', 'is-error');
+  seal.removeAttribute('title');
+  if (state.validationsStatus === 'loading' || state.validationsStatus === 'idle') {
+    seal.textContent = 'Verificando selo...';
+    return;
+  }
+  if (state.validationsStatus === 'error') {
+    seal.textContent = 'Selo indisponivel';
+    seal.classList.add('is-error');
+    return;
+  }
+  const v = activeDroneValidation();
+  if (v) {
+    seal.textContent = `Validado em campo (v${GIMBAL_YAW_LOGIC_VERSION})`;
+    seal.classList.add('is-valid');
+    const date = v.validated_at ? new Date(v.validated_at).toLocaleDateString('pt-BR') : '';
+    seal.title = [date, v.note].filter(Boolean).join(' - ');
+  } else {
+    seal.textContent = `Nao validado (v${GIMBAL_YAW_LOGIC_VERSION})`;
+  }
+}
+
+async function handleDroneValidate() {
+  if (!state.supabaseClient || !state.session || !state.session.user) {
+    showToast('Sessao nao autenticada para salvar o selo.', 'danger');
+    return;
+  }
+  const drone = getActiveDrone();
+  const note = window.prompt(
+    `Confirmar que ${drone.name} voou a missao de validacao com gimbal e yaw corretos (logica v${GIMBAL_YAW_LOGIC_VERSION})?\nNota opcional:`,
+    ''
+  );
+  if (note === null) return;
+  const btn = $('btn-drone-validate');
+  if (btn) btn.disabled = true;
+  try {
+    const saved = await saveDroneValidation(state.supabaseClient, state.session.user.id, {
+      drone_key: state.droneKey,
+      logic_version: GIMBAL_YAW_LOGIC_VERSION,
+      note
+    });
+    state.validations = [saved, ...state.validations.filter((v) => v.id !== saved.id &&
+      !(v.drone_key === saved.drone_key && Number(v.logic_version) === Number(saved.logic_version)))];
+    state.validationsStatus = 'success';
+    showToast(`${drone.name} marcado como validado em campo.`, 'success');
+  } catch (err) {
+    showToast(err && err.message ? err.message : 'Falha ao salvar o selo.', 'danger');
+  } finally {
+    if (btn) btn.disabled = false;
+    renderDroneValidationSeal();
   }
 }
 
@@ -1060,8 +1758,18 @@ async function handleExportAll() {
 
   await maybeAutoSaveBeforeExport(rawFilename || slug);
 
+  let validationPart = null;
+  if (isDoubleGrid() && includeValidationMission()) {
+    try {
+      const wps = getActiveWaypoints();
+      validationPart = buildValidationMission(wps, state.takeoffPoint || suggestTakeoffPoint(wps), getActiveDrone(), splitOptions());
+    } catch (err) {
+      showToast(`Missao de validacao nao gerada: ${err && err.message ? err.message : 'erro'}`, 'danger');
+    }
+  }
+
   try {
-    const pkg = await exportMissionPackage(state.splitResult.parts, config, globalThis.JSZip);
+    const pkg = await exportMissionPackage(getExportParts(), { ...config, validationPart }, globalThis.JSZip);
     if (!pkg.blob) {
       throw new Error('Navegador sem suporte a Blob para download.');
     }
@@ -1108,7 +1816,8 @@ async function handleExportSinglePart(partIdx) {
     return;
   }
 
-  const part = state.splitResult.parts[partIdx];
+  const exportParts = getExportParts();
+  const part = exportParts[partIdx];
   if (!part) return;
 
   const filenameInput = $('export-filename-input');
@@ -1116,7 +1825,8 @@ async function handleExportSinglePart(partIdx) {
   const slug = slugifyMissionName(rawFilename || state.missionName);
   const config = {
     ...buildExportConfig(slug),
-    totalParts: state.splitResult.parts.length
+    totalParts: exportParts.length,
+    partFileLabel: state.plan ? 'arquivo' : 'parte'
   };
 
   await maybeAutoSaveBeforeExport(rawFilename || slug);
@@ -1270,9 +1980,12 @@ function loadMissionIntoWorkspace(mission) {
   state.hasUnsavedChanges = false;
   state.missionType = mission.mission_type || 'grid';
   state.droneKey = mission.drone_key || 'dji-mini-4-pro';
+  const savedParams = mission.flight_params || {};
   state.params = {
     ...DEFAULT_PARAMS,
-    ...(mission.flight_params || {})
+    ...savedParams,
+    // D1: missao salva antes da Dupla 3D Hibrida abre como Nadir Cruzado (nao herda o padrao 'hybrid')
+    doubleGridProfile: savedParams.doubleGridProfile || 'cross_nadir'
   };
   state.areaGeoJson = mission.area_geojson || null;
   state.takeoffPoint = mission.takeoff_point || null;
@@ -1357,6 +2070,7 @@ function populateCustomDroneForm(profile) {
   setVal('custom-drone-img-w', profile.image_width_px);
   setVal('custom-drone-img-h', profile.image_height_px);
   setVal('custom-drone-max-speed', profile.max_safe_speed_ms);
+  setVal('custom-drone-avg-photo-mb', profile.avg_photo_mb);
   const shutterEl = $('custom-drone-mech-shutter');
   if (shutterEl) shutterEl.checked = Boolean(profile.has_mechanical_shutter);
 }
@@ -1379,7 +2093,8 @@ async function handleSaveCustomDrone(event) {
     image_height_px: Number($('custom-drone-img-h') && $('custom-drone-img-h').value),
     max_flight_time_min: Number($('custom-drone-flight-time') && $('custom-drone-flight-time').value),
     max_safe_speed_ms: Number($('custom-drone-max-speed') && $('custom-drone-max-speed').value),
-    has_mechanical_shutter: Boolean($('custom-drone-mech-shutter') && $('custom-drone-mech-shutter').checked)
+    has_mechanical_shutter: Boolean($('custom-drone-mech-shutter') && $('custom-drone-mech-shutter').checked),
+    avg_photo_mb: ($('custom-drone-avg-photo-mb') && $('custom-drone-avg-photo-mb').value.trim()) || null
   };
 
   const validation = validateCustomDrone(raw);
@@ -1573,6 +2288,10 @@ function bindStaticListenersOnce() {
       state.elevationResult = null;
       state.elevationStatus = 'idle';
       state.splitResult = null;
+      state.plan = null;
+      cancelReliefCheck();
+      const legend = $('map-pass-legend');
+      if (legend) legend.hidden = true;
       if (state.mapController) {
         state.mapController.clearGeometry();
         state.mapController.clearTakeoffPoint();
@@ -2025,6 +2744,81 @@ function bindStaticListenersOnce() {
   bindSliderAndNumber('range-rotation', 'input-rotation', 'rotationDeg', { min: 0, max: 359, fetchElevation: true });
   bindSliderAndNumber('range-overshoot', 'input-overshoot', 'overshootM', { min: 0, max: 100, fetchElevation: true });
   bindSliderAndNumber('range-gimbal', 'input-gimbal', 'gimbalPitchDeg', { min: -90, max: -45, fetchElevation: false });
+  bindSliderAndNumber('range-oblique-pitch', 'input-oblique-pitch', 'obliquePitchDeg', { min: -75, max: -45, fetchElevation: true });
+
+  // Dupla 3D: perfil, fachadas, comparador e filtro de grade do mapa
+  const profileGroup = $('double-grid-profile-group');
+  if (profileGroup) {
+    profileGroup.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('[data-profile]');
+      if (!btn || btn.dataset.profile === state.params.doubleGridProfile) return;
+      state.params.doubleGridProfile = btn.dataset.profile;
+      markMissionDirty();
+      recomputeMission({ fetchElevation: true });
+    });
+  }
+
+  const facadesToggle = $('toggle-outer-facades');
+  if (facadesToggle) {
+    facadesToggle.addEventListener('change', () => {
+      state.params.coverOuterFacades = facadesToggle.checked;
+      markMissionDirty();
+      recomputeMission({ fetchElevation: true });
+    });
+  }
+
+  const compareDetails = $('profile-compare');
+  if (compareDetails) {
+    compareDetails.addEventListener('toggle', () => {
+      if (compareDetails.open) renderProfileCompare();
+    });
+  }
+
+  const compareBody = $('profile-compare-body');
+  if (compareBody) {
+    compareBody.addEventListener('click', (ev) => {
+      const row = ev.target.closest('[data-compare-profile]');
+      if (!row) return;
+      const key = row.dataset.compareProfile;
+      if (key === 'grid') {
+        state.missionType = 'grid';
+      } else {
+        state.missionType = 'double_grid';
+        state.params.doubleGridProfile = key;
+      }
+      syncMissionTypeUI();
+      markMissionDirty();
+      recomputeMission({ fetchElevation: true });
+    });
+  }
+
+  const passFilterGroup = $('pass-filter-group');
+  if (passFilterGroup) {
+    passFilterGroup.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('[data-pass-filter]');
+      if (!btn) return;
+      const raw = btn.dataset.passFilter;
+      passFilterGroup.querySelectorAll('[data-pass-filter]').forEach((item) => {
+        const active = item === btn;
+        item.classList.toggle('is-active', active);
+        item.setAttribute('aria-pressed', String(active));
+      });
+      if (state.mapController) state.mapController.setPassFilter(raw === 'all' ? 'all' : Number(raw));
+    });
+  }
+
+  const alertsContainer = $('alerts-container');
+  if (alertsContainer) {
+    alertsContainer.addEventListener('click', (ev) => {
+      if (ev.target.closest('[data-relief-retry]')) runReliefCheck();
+    });
+  }
+
+  // Selo de validacao em campo do drone
+  const btnValidate = $('btn-drone-validate');
+  if (btnValidate) btnValidate.addEventListener('click', () => handleDroneValidate());
+  const btnValidationRetry = $('btn-drone-validation-retry');
+  if (btnValidationRetry) btnValidationRetry.addEventListener('click', () => loadDroneValidations());
 
   // Intervalo de disparo
   const intervalGroup = $('interval-mode-group');
@@ -2163,6 +2957,41 @@ function bindStaticListenersOnce() {
       openModal('modal-export');
     });
   }
+
+  const exportFormatField = $('export-format-field');
+  if (exportFormatField) {
+    exportFormatField.addEventListener('change', (ev) => {
+      if (!ev.target.matches('input[name="export-format"]')) return;
+      state.params.exportFormat = ev.target.value === 'per_battery' ? 'per_battery' : 'single';
+      markMissionDirty();
+      recomputeSplitAndRenderMap();
+      populateExportModal({ keepFilename: true });
+    });
+  }
+
+  const includeValidation = $('export-include-validation');
+  if (includeValidation) {
+    includeValidation.addEventListener('change', () => {
+      state.params.includeValidationMission = includeValidation.checked;
+      markMissionDirty();
+      populateExportModal({ keepFilename: true });
+    });
+  }
+
+  const btnFlightSheet = $('btn-open-flight-sheet');
+  if (btnFlightSheet) {
+    btnFlightSheet.addEventListener('click', () => {
+      if (validateBeforeExport()) return;
+      populateFlightSheet();
+      openModal('modal-flight-sheet');
+    });
+  }
+  const btnPrintSheet = $('btn-print-flight-sheet');
+  if (btnPrintSheet) btnPrintSheet.addEventListener('click', () => window.print());
+  const resumeSelect = $('resume-file-select');
+  if (resumeSelect) resumeSelect.addEventListener('change', () => updateResumeResult());
+  const resumeLast = $('resume-last-wp');
+  if (resumeLast) resumeLast.addEventListener('input', () => updateResumeResult());
 
   const btnExportAll = $('btn-export-download-all');
   if (btnExportAll) {
@@ -2310,6 +3139,7 @@ async function initApp(session) {
   syncAllInputsFromState();
   updateSaveStatusUI();
   recomputeMission({ fetchElevation: false });
+  loadDroneValidations(); // selo em segundo plano: nunca bloqueia o uso nem a exportacao
   showFirstUseHintOnce();
 
   window.setTimeout(() => {

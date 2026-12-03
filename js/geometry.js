@@ -546,35 +546,163 @@ export function generateSimpleGrid(polygonGeoJson, options = {}) {
   };
 }
 
+/** Fator da extensao de borda obliqua: d = OBLIQUE_EDGE_FACTOR * H * tan(theta). Calibravel em campo. */
+export const OBLIQUE_EDGE_FACTOR = 0.5;
+
+const DIAGONAL_EDGE_RATIO = 0.71; // ~cos(45): parcela lateral/frontal do alcance da camera diagonal
+
+/** Azimute (0..360, Norte=0, horario) de a para b em {lat, lon}. */
+function bearingDeg(a, b) {
+  const dx = (b.lon - a.lon) * Math.cos(toRad((a.lat + b.lat) / 2));
+  const dy = b.lat - a.lat;
+  return normalizeAngleDeg(toDeg(Math.atan2(dx, dy)));
+}
+
 /**
- * Gera uma Grade Dupla (3D) ortogonal conectando a segunda malha pela extremidade mais proxima da primeira.
+ * Expande o poligono para fora por marginM e devolve Feature Polygon GeoJSON.
+ * ponytail: usa o fecho convexo (poligono concavo vira o contorno convexo expandido, sempre contendo o original);
+ * trocar por buffer real (turf.buffer) se areas muito concavas precisarem de contorno justo.
+ */
+function expandPolygonGeoJson(polygonGeoJson, marginM) {
+  const outer = extractPolygonRings(polygonGeoJson)[0];
+  const proj = createLocalProjection(outer);
+  const hull = convexHull2D(outer.slice(0, -1).map((pt) => proj.toLocal(pt)));
+  const n = hull.length;
+  // Fecho anti-horario => normal externa fica a direita da aresta
+  const normal = (p, q) => {
+    const len = Math.hypot(q.x - p.x, q.y - p.y) || 1;
+    return { x: (q.y - p.y) / len, y: -(q.x - p.x) / len };
+  };
+  const pts = [];
+  for (let i = 0; i < n; i += 1) {
+    const cur = hull[i];
+    const n1 = normal(hull[(i - 1 + n) % n], cur);
+    const n2 = normal(cur, hull[(i + 1) % n]);
+    const bl = Math.hypot(n1.x + n2.x, n1.y + n2.y) || 1;
+    for (const d of [n1, { x: (n1.x + n2.x) / bl, y: (n1.y + n2.y) / bl }, n2]) {
+      pts.push({ x: cur.x + d.x * marginM, y: cur.y + d.y * marginM });
+    }
+  }
+  const ring = convexHull2D(pts).map(({ x, y }) => {
+    const g = proj.toGeo(x, y);
+    return [g.lon, g.lat];
+  });
+  ring.push(ring[0]);
+  return { type: 'Feature', properties: {}, geometry: { type: 'Polygon', coordinates: [ring] } };
+}
+
+function resolvePassConfig(passIndex, profile, options, primaryAngle) {
+  const oblique = profile === 'full_oblique' || (profile === 'hybrid' && passIndex === 2);
+  const cameraMode = !oblique ? 'nadir' : profile === 'hybrid' ? 'diagonal' : 'forward';
+  // Spec D2: faixa [-75, -45]; ausente/vazio/nao numerico => -60
+  const rawPitch = options.obliquePitchDeg === '' || options.obliquePitchDeg == null ? NaN : Number(options.obliquePitchDeg);
+  const gimbalPitchDeg = oblique ? Math.min(-45, Math.max(-75, Number.isFinite(rawPitch) ? rawPitch : -60)) : -90;
+  const thetaDeg = 90 - Math.abs(gimbalPitchDeg);
+  const altitudeM = Number(options.altitudeM);
+  const d = oblique && options.coverOuterFacades !== false && Number.isFinite(altitudeM) && altitudeM > 0
+    ? OBLIQUE_EDGE_FACTOR * altitudeM * Math.tan(toRad(thetaDeg))
+    : 0;
+  const passOpts = options['pass' + passIndex] || {};
+  const baseOvershoot = Math.max(0, Number(options.overshootM ?? 15));
+  const edge = cameraMode === 'diagonal' ? DIAGONAL_EDGE_RATIO * d : d;
+  return {
+    passIndex,
+    role: oblique ? 'oblique' : 'nadir',
+    gimbalPitchDeg,
+    cameraMode,
+    lineAngleDeg: passIndex === 1 ? primaryAngle : normalizeAngleDeg(primaryAngle + 90),
+    lineSpacingM: Number(passOpts.lineSpacingM ?? options.lineSpacingM),
+    overshootM: baseOvershoot + (cameraMode === 'diagonal' ? 0 : d), // diagonal: pontas ja ganham 0.71*d pela expansao
+    extensionM: roundTo(d, 2),
+    extendedAreaGeoJson: null,
+    // Internos (removidos de passes[] no retorno)
+    lateralMarginM: cameraMode === 'diagonal' ? edge : 0,
+    speedMs: passOpts.speedMs ?? options.speedMs ?? null,
+    intervalS: passOpts.intervalS ?? options.intervalS ?? null
+  };
+}
+
+/** Aplica camera/velocidade da passada as linhas e waypoints de uma malha gerada por generateSimpleGrid. */
+function annotatePass(grid, cfg) {
+  const byLine = new Map();
+  const lines = grid.lines.map((line) => {
+    const travelAzimuthDeg = roundTo(bearingDeg(line.start, line.end), 2);
+    const headingDeg = cfg.cameraMode === 'nadir'
+      ? null
+      : roundTo(normalizeAngleDeg(travelAzimuthDeg + (cfg.cameraMode === 'diagonal' ? 45 : 0)), 2);
+    const out = {
+      ...line,
+      passIndex: cfg.passIndex,
+      headingDeg,
+      travelAzimuthDeg,
+      midpoint: {
+        lat: roundTo((line.start.lat + line.end.lat) / 2, 7),
+        lon: roundTo((line.start.lon + line.end.lon) / 2, 7)
+      }
+    };
+    byLine.set(line.lineIndex, out);
+    return out;
+  });
+  const waypoints = grid.waypoints.map((wp) => ({
+    ...wp,
+    passIndex: cfg.passIndex,
+    gimbalPitchDeg: cfg.gimbalPitchDeg,
+    headingDeg: byLine.get(wp.lineIndex).headingDeg,
+    headingMode: cfg.cameraMode === 'diagonal' ? 'fixedPerPoint' : 'followWayline',
+    speedMs: cfg.speedMs,
+    intervalS: cfg.intervalS
+  }));
+  return { waypoints, lines };
+}
+
+/**
+ * Gera uma Grade Dupla (3D): segunda malha ortogonal conectada pela extremidade mais proxima da primeira.
+ * Perfis (options.profile): 'cross_nadir' (padrao, -90 nas duas), 'hybrid' (G1 -90 + G2 obliqua diagonal),
+ * 'full_oblique' (G1 e G2 obliquas olhando para frente). Contrato em docs/specs/dupla-3d-hibrida.md secao 3.
  * @param {object} polygonGeoJson
  * @param {object} options
- * @returns {{ waypoints: Array<object>, lines: Array<object>, stats: object }}
+ * @returns {{ waypoints: Array<object>, lines: Array<object>, passes: Array<object>, stats: object }}
  */
 export function generateDoubleGrid(polygonGeoJson, options = {}) {
+  const profile = ['hybrid', 'full_oblique'].includes(options.profile) ? options.profile : 'cross_nadir';
   const primaryAngle = options.angleDeg !== undefined && options.angleDeg !== null
     ? normalizeAngleDeg(options.angleDeg)
     : computeOptimalAngle(polygonGeoJson);
   const secondaryAngle = normalizeAngleDeg(primaryAngle + 90);
+  const passes = [1, 2].map((i) => resolvePassConfig(i, profile, options, primaryAngle));
 
-  const pass1 = generateSimpleGrid(polygonGeoJson, {
+  // Diagonal: malha sobre o poligono expandido (margem lateral 0.71*d); frente: so overshoot, contorno = poligono + d
+  for (const cfg of passes) {
+    if (cfg.extensionM > 0) {
+      cfg.extendedAreaGeoJson = expandPolygonGeoJson(polygonGeoJson, cfg.lateralMarginM || cfg.extensionM);
+    }
+  }
+
+  const gridFor = (cfg, extra) => generateSimpleGrid(cfg.lateralMarginM > 0 ? cfg.extendedAreaGeoJson : polygonGeoJson, {
     ...options,
-    angleDeg: primaryAngle,
-    _passIndex: 1
+    lineSpacingM: cfg.lineSpacingM,
+    overshootM: cfg.overshootM,
+    angleDeg: cfg.lineAngleDeg,
+    _passIndex: cfg.passIndex,
+    ...extra
   });
+  const passesOut = passes.map(({ lateralMarginM, speedMs, intervalS, ...meta }) => meta);
+
+  const pass1 = gridFor(passes[0], {});
 
   if (pass1.waypoints.length === 0) {
     return {
       waypoints: [],
       lines: [],
+      passes: passesOut,
       stats: {
         lineCount: 0,
         waypointCount: 0,
         totalDistanceM: 0,
         mappingDistanceM: 0,
         angleDeg: primaryAngle,
-        secondaryAngleDeg: secondaryAngle
+        secondaryAngleDeg: secondaryAngle,
+        profile
       }
     };
   }
@@ -587,15 +715,7 @@ export function generateDoubleGrid(polygonGeoJson, options = {}) {
     { reverseDirection: false, _flipParity: true },
     { reverseDirection: true, _flipParity: false },
     { reverseDirection: true, _flipParity: true }
-  ].map((variant) =>
-    generateSimpleGrid(polygonGeoJson, {
-      ...options,
-      angleDeg: secondaryAngle,
-      reverseDirection: variant.reverseDirection,
-      _flipParity: variant._flipParity,
-      _passIndex: 2
-    })
-  );
+  ].map((variant) => gridFor(passes[1], variant));
 
   let bestPass2 = candidates[0];
   let bestDist = Infinity;
@@ -609,20 +729,22 @@ export function generateDoubleGrid(polygonGeoJson, options = {}) {
     }
   }
 
+  // Heading derivado do sentido de cada linha, ja decidido acima
+  const a1 = annotatePass(pass1, passes[0]);
+  const a2 = annotatePass(bestPass2, passes[1]);
+
   const lineOffset = pass1.lines.length;
-  const combinedLines = pass1.lines.concat(
-    bestPass2.lines.map((line, idx) => ({
+  const combinedLines = a1.lines.concat(
+    a2.lines.map((line, idx) => ({
       ...line,
-      lineIndex: lineOffset + idx,
-      passIndex: 2
+      lineIndex: lineOffset + idx
     }))
   );
 
-  const combinedWaypoints = pass1.waypoints.concat(
-    bestPass2.waypoints.map((wp) => ({
+  const combinedWaypoints = a1.waypoints.concat(
+    a2.waypoints.map((wp) => ({
       ...wp,
-      lineIndex: lineOffset + wp.lineIndex,
-      passIndex: 2
+      lineIndex: lineOffset + wp.lineIndex
     }))
   ).map((wp, idx) => ({
     ...wp,
@@ -632,11 +754,13 @@ export function generateDoubleGrid(polygonGeoJson, options = {}) {
   return {
     waypoints: combinedWaypoints,
     lines: combinedLines,
+    passes: passesOut,
     stats: computeWaypointStats(combinedWaypoints, {
       lineCount: combinedLines.length,
       angleDeg: primaryAngle,
       secondaryAngleDeg: secondaryAngle,
-      transitionDistanceM: roundTo(bestDist, 2)
+      transitionDistanceM: roundTo(bestDist, 2),
+      profile
     })
   };
 }

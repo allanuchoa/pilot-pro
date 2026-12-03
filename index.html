@@ -4,6 +4,8 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>Pilot Pro | Allan Workbench</title>
+  <link rel="icon" href="data:,">
+
 
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -322,6 +324,23 @@
           </div>
         </div>
 
+        <!-- Legenda compacta e filtro de grade (Dupla 3D) -->
+        <div id="map-pass-legend" class="map-pass-legend" hidden>
+          <div id="pass-filter-group" class="segmented-group segmented-compact" role="group" aria-label="Filtrar grade no mapa">
+            <button type="button" class="segmented-btn is-active" data-pass-filter="all" aria-pressed="true">Ambas</button>
+            <button type="button" class="segmented-btn" data-pass-filter="1" aria-pressed="false">G1</button>
+            <button type="button" class="segmented-btn" data-pass-filter="2" aria-pressed="false">G2</button>
+          </div>
+          <ul class="legend-list">
+            <li><span class="legend-swatch legend-solid" aria-hidden="true"></span>G1</li>
+            <li><span class="legend-swatch legend-dashed" aria-hidden="true"></span>G2</li>
+            <li><span class="legend-arrow" aria-hidden="true">&uarr;</span>Camera</li>
+            <li><span class="legend-swatch legend-dashdot" aria-hidden="true"></span>Area estendida</li>
+            <li><span class="legend-rc mono" aria-hidden="true">12</span>WP no RC</li>
+            <li>Cor = bateria</li>
+          </ul>
+        </div>
+
         <!-- Container Leaflet -->
         <div id="map" class="map-container" role="application" aria-label="Mapa interativo de planejamento de voo"></div>
 
@@ -464,6 +483,11 @@
               <select id="select-drone" class="select-input"></select>
             </div>
             <div id="drone-spec-summary" class="spec-summary mono"></div>
+            <div class="validation-row">
+              <span id="drone-validation-seal" class="badge-mono" aria-live="polite">Verificando selo...</span>
+              <button type="button" id="btn-drone-validation-retry" class="btn-link" hidden>Tentar novamente</button>
+              <button type="button" id="btn-drone-validate" class="btn btn-secondary btn-xs">Validei em campo</button>
+            </div>
           </section>
 
           <!-- 2. Tipo de Missao -->
@@ -481,6 +505,46 @@
               <button type="button" id="btn-type-corridor" class="segmented-btn" data-mission-type="corridor" aria-pressed="false">
                 Corredor
               </button>
+            </div>
+
+            <div id="double-grid-profile-block" class="field" hidden>
+              <span id="profile-3d-label" class="field-label">Perfil 3D</span>
+              <div id="double-grid-profile-group" class="segmented-group" role="group" aria-labelledby="profile-3d-label">
+                <button type="button" class="segmented-btn is-active" data-profile="hybrid" aria-pressed="true">Hibrido</button>
+                <button type="button" class="segmented-btn" data-profile="full_oblique" aria-pressed="false">Obliquo</button>
+                <button type="button" class="segmented-btn" data-profile="cross_nadir" aria-pressed="false">Cruzado</button>
+              </div>
+              <p id="double-grid-profile-help" class="profile-help"></p>
+
+              <details id="double-grid-advanced" class="collapsible">
+                <summary>Avancado</summary>
+                <div class="collapsible-body">
+                  <div id="oblique-pitch-field" class="field-slider">
+                    <div class="field-label-row">
+                      <label for="input-oblique-pitch">Angulo obliquo (graus)</label>
+                      <input type="number" id="input-oblique-pitch" class="num-input mono" min="-75" max="-45" step="1" value="-60">
+                    </div>
+                    <input type="range" id="range-oblique-pitch" class="range-input" min="-75" max="-45" step="1" value="-60" aria-label="Angulo obliquo">
+                    <small class="muted-note">-45 a -75 (mais perto de -90 = mais vertical)</small>
+                  </div>
+                  <div id="outer-facades-field" class="toggle-row">
+                    <label for="toggle-outer-facades" class="toggle-label">
+                      <span>Cobrir fachadas externas da borda <strong id="facades-extension-badge" class="mono"></strong></span>
+                      <small>Estende a grade obliqua alem do poligono</small>
+                    </label>
+                    <input type="checkbox" id="toggle-outer-facades" class="switch-input" checked>
+                  </div>
+                </div>
+              </details>
+
+              <details id="profile-compare" class="collapsible">
+                <summary>Comparar perfis</summary>
+                <div class="collapsible-body">
+                  <div id="profile-compare-body" class="compare-table mono">
+                    <p class="muted-note">Desenhe uma area para comparar.</p>
+                  </div>
+                </div>
+              </details>
             </div>
 
             <div id="corridor-width-group" class="field-slider" hidden>
@@ -585,6 +649,7 @@
                 <strong id="readout-storage">--</strong>
               </div>
             </div>
+            <div id="photogrammetry-readout-dual" class="dual-readout mono" hidden></div>
           </section>
 
           <!-- 4. Geometria da Rota -->
@@ -655,7 +720,7 @@
               <h2 class="section-title">Camera e Operacao</h2>
             </div>
 
-            <div class="field-slider">
+            <div id="gimbal-field" class="field-slider">
               <div class="field-label-row">
                 <label for="input-gimbal">Angulo do Gimbal (graus)</label>
                 <input type="number" id="input-gimbal" class="num-input mono" min="-90" max="-45" step="1" value="-90">
@@ -763,8 +828,27 @@
 
         <div id="export-validation-error" class="alert-card alert-danger" hidden role="alert"></div>
 
+        <fieldset id="export-format-field" class="field export-format">
+          <legend class="field-label">Formato</legend>
+          <label class="radio-row">
+            <input type="radio" name="export-format" value="single" checked>
+            <span>Missao unica + plano de retomada <small>(padrao: troque a bateria e retome no WP indicado)</small></span>
+          </label>
+          <label class="radio-row">
+            <input type="radio" name="export-format" value="per_battery">
+            <span>Uma missao por bateria</span>
+          </label>
+        </fieldset>
+
+        <label id="export-include-validation-row" class="export-save-option" for="export-include-validation" hidden>
+          <input type="checkbox" id="export-include-validation" class="checkbox-input">
+          <span>Incluir missao de validacao (<span class="mono">00-validacao.kmz</span>, ~3 min perto da decolagem)</span>
+        </label>
+
+        <div id="export-seal-warning" class="alert-card alert-warning" hidden></div>
+
         <div class="field">
-          <span class="field-label">Partes geradas</span>
+          <span id="export-parts-title" class="field-label">Partes geradas</span>
           <div id="export-parts-list" class="export-parts-list"></div>
         </div>
 
@@ -785,6 +869,9 @@
         <button type="button" id="btn-export-guide-link" class="btn btn-ghost btn-sm">
           Como importar no DJI Fly?
         </button>
+        <button type="button" id="btn-open-flight-sheet" class="btn btn-secondary btn-sm">
+          Ficha de voo
+        </button>
         <div class="modal-footer-right">
           <button type="button" class="btn btn-secondary btn-sm" data-close-modal="modal-export">
             Cancelar
@@ -793,6 +880,50 @@
             Baixar KMZ
           </button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 1b: Ficha de voo (imprimivel / celular) com calculadora de retomada -->
+  <div id="modal-flight-sheet" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="modal-flight-sheet-title">
+    <div class="modal-card modal-card-lg">
+      <div class="modal-header">
+        <h2 id="modal-flight-sheet-title">Ficha de voo</h2>
+        <div class="modal-footer-right no-print">
+          <button type="button" id="btn-print-flight-sheet" class="btn btn-primary btn-xs">Imprimir</button>
+          <button type="button" class="btn btn-ghost btn-xs" data-close-modal="modal-flight-sheet" aria-label="Fechar ficha de voo">
+            Fechar
+          </button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <p id="flight-sheet-meta" class="muted-note"></p>
+        <div class="sheet-table-wrap">
+          <table class="sheet-table mono">
+            <thead>
+              <tr><th scope="col">Bateria</th><th scope="col">Arquivo</th><th scope="col">WP inicio / fim (RC)</th><th scope="col">Grade</th><th scope="col">Gimbal</th><th scope="col">Tempo</th></tr>
+            </thead>
+            <tbody id="flight-sheet-rows"></tbody>
+          </table>
+        </div>
+
+        <section id="resume-calculator" class="resume-calc no-print" aria-labelledby="resume-calc-title">
+          <h3 id="resume-calc-title" class="section-title">Calculadora de retomada</h3>
+          <div class="field-two-col">
+            <label class="field-compact">
+              <span>Arquivo</span>
+              <select id="resume-file-select" class="select-input"></select>
+            </label>
+            <label class="field-compact">
+              <span>Ultimo WP concluido</span>
+              <input type="number" id="resume-last-wp" class="text-input mono" min="1" step="1" inputmode="numeric">
+            </label>
+          </div>
+          <div id="resume-result" class="info-box mono" aria-live="polite">Informe o ultimo WP concluido.</div>
+        </section>
+        <p id="resume-unavailable" class="muted-note no-print" hidden>
+          Calculadora de retomada disponivel no formato "Missao unica + plano de retomada".
+        </p>
       </div>
     </div>
   </div>
@@ -906,6 +1037,13 @@
               <span>Velocidade Segura (m/s)</span>
               <input type="number" id="custom-drone-max-speed" class="text-input mono" step="0.5" min="1" max="25" required>
             </label>
+            <label class="field-compact">
+              <span>Foto media (MB, opcional)</span>
+              <input type="number" id="custom-drone-avg-photo-mb" class="text-input mono" step="0.1" min="0.1" max="200" placeholder="MP x 0.5">
+            </label>
+          </div>
+
+          <div class="field-two-col">
             <div class="toggle-row toggle-row-inline">
               <label for="custom-drone-mech-shutter" class="toggle-label">
                 <span>Obturador Mecanico</span>

@@ -118,7 +118,36 @@ export function parseCoordinatePair(text) {
   return { lat, lon };
 }
 
+/**
+ * Setas de yaw (D4b): uma por linha obliqua, no ponto medio, apontando para onde a camera olha.
+ * Mesma fonte do WPML: o headingDeg dos waypoints da linha (nao o azimute de deslocamento).
+ * @param {Array<{lineIndex:number, passIndex?:number, midpoint?:{lat:number, lon:number}}>} lines
+ * @param {Array<{lineIndex:number, headingDeg?:number|null}>} waypoints
+ * @returns {Array<{lat:number, lon:number, rotationDeg:number, lineIndex:number, passIndex:number}>}
+ */
+export function buildYawArrows(lines, waypoints) {
+  const headingByLine = new Map();
+  (waypoints || []).forEach((wp) => {
+    if (Number.isFinite(wp.headingDeg) && !headingByLine.has(wp.lineIndex)) {
+      headingByLine.set(wp.lineIndex, wp.headingDeg);
+    }
+  });
+  return (lines || [])
+    .filter((line) => line.midpoint && headingByLine.has(line.lineIndex))
+    .map((line) => ({
+      lat: line.midpoint.lat,
+      lon: line.midpoint.lon,
+      rotationDeg: headingByLine.get(line.lineIndex),
+      lineIndex: line.lineIndex,
+      passIndex: line.passIndex ?? 1
+    }));
+}
+
 const MAP_MAX_ZOOM = 21;
+/** Zoom a partir do qual todos os numeros RC aparecem; abaixo, so os que nao colidem. */
+const RC_ALL_ZOOM = 17;
+/** Distancia minima (px) entre ancoras de rotulos no mapa. */
+const LABEL_MIN_PX = 24;
 const FALLBACK_MAX_LEVELS_UP = 4;
 
 /**
@@ -406,6 +435,9 @@ export class MapController {
     this.routeLayer = L.layerGroup().addTo(this.map);
     this.takeoffLayer = L.layerGroup().addTo(this.map);
     this.overlayLayer = L.layerGroup().addTo(this.map);
+    this.labelLayer = L.layerGroup().addTo(this.map);
+    this._labelData = null;
+    this.map.on('zoomend', () => this._placeLabels());
 
     this.mode = 'draw-polygon';
     this.geometryType = 'polygon';
@@ -753,15 +785,43 @@ export class MapController {
     this.takeoffLayer.clearLayers();
   }
 
+  /**
+   * Desenha a rota: cor = bateria (part.color), estilo = grade (G1 continua, G2 tracejada).
+   * options.route { waypoints, lines, passes } (setas de yaw e contorno estendido), options.batteryMarkers
+   * [{lat, lon, label, title, color}], options.rcLabels [{lat, lon, text, passIndex}]. Filtro via setPassFilter.
+   */
   renderMissionParts(parts = [], options = {}) {
+    this._lastRender = { parts, options };
     const L = globalThis.L;
     this.routeLayer.clearLayers();
 
     if (!Array.isArray(parts) || parts.length === 0) {
+      this._labelData = null;
+      this.labelLayer.clearLayers();
       return;
     }
 
     const takeoff = options.takeoffPoint || this.takeoffPoint;
+    const filter = this.passFilter || 'all';
+    const showPass = (p) => filter === 'all' || filter === (p ?? 1);
+    const route = options.route || null;
+    const clean = (text) => String(text ?? '')
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+    // Contorno estendido da obliqua (traco-ponto), sem preenchimento
+    if (route && Array.isArray(route.passes)) {
+      const seen = new Set();
+      route.passes.forEach((pass) => {
+        if (!pass.extendedAreaGeoJson || !showPass(pass.passIndex)) return;
+        const key = JSON.stringify(pass.extendedAreaGeoJson.geometry);
+        if (seen.has(key)) return;
+        seen.add(key);
+        L.geoJSON(pass.extendedAreaGeoJson, {
+          style: { color: '#f4f4f5', weight: 1.2, opacity: 0.7, fill: false, dashArray: '10 4 2 4' },
+          interactive: false
+        }).addTo(this.routeLayer);
+      });
+    }
 
     parts.forEach((part, idx) => {
       const waypoints = Array.isArray(part.waypoints) ? part.waypoints : [];
@@ -769,70 +829,154 @@ export class MapController {
 
       const color = part.color || ROUTE_COLORS[idx % ROUTE_COLORS.length];
       const latLngs = waypoints.map((wp) => [wp.lat, wp.lon]);
+      const partNum = part.partIndex || (idx + 1);
+      const name = part.label || `Parte ${partNum}`;
 
       // Linha de transito decolagem -> inicio e fim -> decolagem
-      if (takeoff && Number.isFinite(takeoff.lat) && Number.isFinite(takeoff.lon)) {
-        L.polyline(
-          [[takeoff.lat, takeoff.lon], latLngs[0]],
-          {
-            color,
-            weight: 1.5,
-            opacity: 0.5,
-            dashArray: '4 6'
-          }
-        ).addTo(this.routeLayer);
-
-        L.polyline(
-          [latLngs[latLngs.length - 1], [takeoff.lat, takeoff.lon]],
-          {
-            color,
-            weight: 1.5,
-            opacity: 0.4,
-            dashArray: '4 6'
-          }
-        ).addTo(this.routeLayer);
+      if (filter === 'all' && takeoff && Number.isFinite(takeoff.lat) && Number.isFinite(takeoff.lon)) {
+        L.polyline([[takeoff.lat, takeoff.lon], latLngs[0]], {
+          color, weight: 1.5, opacity: 0.5, dashArray: '4 6'
+        }).addTo(this.routeLayer);
+        L.polyline([latLngs[latLngs.length - 1], [takeoff.lat, takeoff.lon]], {
+          color, weight: 1.5, opacity: 0.4, dashArray: '4 6'
+        }).addTo(this.routeLayer);
       }
 
-      const routeLine = L.polyline(latLngs, {
-        color,
-        weight: 2.5,
-        opacity: 0.95
-      });
+      const durationText = Number.isFinite(part.durationMin) ? ` (${part.durationMin.toFixed(1)} min)` : '';
+      const tooltip = `${name}: ${waypoints.length} waypoints${durationText}`;
 
-      const partNum = part.partIndex || (idx + 1);
-      const durationText = Number.isFinite(part.durationMin) ? `${part.durationMin.toFixed(1)} min` : '';
-      routeLine.bindTooltip(
-        `Parte ${partNum}: ${waypoints.length} waypoints${durationText ? ` (${durationText})` : ''}`,
-        { sticky: true }
-      );
-      routeLine.addTo(this.routeLayer);
+      // Trechos consecutivos da mesma grade viram uma polilinha; a perna de transicao leva o estilo da grade de destino
+      let run = [latLngs[0]];
+      let runPass = waypoints[1].passIndex ?? 1;
+      const flush = () => {
+        if (run.length >= 2 && showPass(runPass)) {
+          L.polyline(run, {
+            color,
+            weight: 2.5,
+            opacity: 0.95,
+            dashArray: runPass === 2 ? '8 6' : null
+          }).bindTooltip(tooltip, { sticky: true }).addTo(this.routeLayer);
+        }
+      };
+      for (let i = 1; i < waypoints.length; i += 1) {
+        const pass = waypoints[i].passIndex ?? 1;
+        if (pass !== runPass) {
+          flush();
+          run = [latLngs[i - 1]];
+          runPass = pass;
+        }
+        run.push(latLngs[i]);
+      }
+      flush();
 
-      // Marcador de inicio da parte
+      if (filter !== 'all') return;
+
       L.circleMarker(latLngs[0], {
-        radius: 5,
-        color: '#101010',
-        weight: 2,
-        fillColor: color,
-        fillOpacity: 1
-      })
-        .bindTooltip(`Inicio Parte ${partNum}`, { direction: 'top' })
-        .addTo(this.routeLayer);
+        radius: 5, color: '#101010', weight: 2, fillColor: color, fillOpacity: 1
+      }).bindTooltip(`Inicio ${name}`, { direction: 'top' }).addTo(this.routeLayer);
 
-      // Marcador de fim da parte
       L.circleMarker(latLngs[latLngs.length - 1], {
-        radius: 4,
-        color: color,
-        weight: 2,
-        fillColor: '#101010',
-        fillOpacity: 1
-      })
-        .bindTooltip(`Fim Parte ${partNum}`, { direction: 'top' })
-        .addTo(this.routeLayer);
+        radius: 4, color, weight: 2, fillColor: '#101010', fillOpacity: 1
+      }).bindTooltip(`Fim ${name}`, { direction: 'top' }).addTo(this.routeLayer);
+    });
+
+    // Setas de yaw: desenhadas ja no angulo final (sem animacao de giro)
+    if (route) {
+      buildYawArrows(route.lines, route.waypoints).forEach((arrow) => {
+        if (!showPass(arrow.passIndex)) return;
+        L.marker([arrow.lat, arrow.lon], {
+          icon: L.divIcon({
+            className: 'ppr-yaw-arrow-icon',
+            html: `<svg width="22" height="22" viewBox="-11 -11 22 22" style="transform: rotate(${Number(arrow.rotationDeg)}deg);" aria-hidden="true"><path d="M0 -10 L6 5 L0 2 L-6 5 Z" fill="#f4f4f5" stroke="#101010" stroke-width="1.5" stroke-linejoin="round"/></svg>`,
+            iconSize: [22, 22],
+            iconAnchor: [11, 11]
+          }),
+          interactive: false,
+          keyboard: false
+        }).addTo(this.routeLayer);
+      });
+    }
+
+    // Rotulos (numeros RC e trocas de bateria) dependem do zoom: posicionados por _placeLabels (zoomend)
+    this._labelData = {
+      rc: (options.rcLabels || []).filter((lbl) => showPass(lbl.passIndex)),
+      bat: filter === 'all' ? (options.batteryMarkers || []) : []
+    };
+    this._placeLabels();
+  }
+
+  /**
+   * Coloca rotulos sem sobreposicao (guloso, em pixels do zoom atual), sem animacao.
+   * Trocas de bateria primeiro: rotulo completo se couber, senao ponto numerado com o texto no tooltip
+   * (ponto que colidiria com outro rotulo e omitido neste zoom; aproxime para ver).
+   * Numeros RC: todos com zoom >= RC_ALL_ZOOM; abaixo disso, so os que ficam a >= LABEL_MIN_PX de outro rotulo.
+   */
+  _placeLabels() {
+    const L = globalThis.L;
+    this.labelLayer.clearLayers();
+    const data = this._labelData;
+    if (!data) return;
+
+    const clean = (text) => String(text ?? '')
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const placed = [];
+    const toPx = (p) => this.map.latLngToLayerPoint([p.lat, p.lon]);
+    const fullBoxes = [];
+    // Caixa aproximada do rotulo completo (centrado): ~6.5 px por caractere a 10 px mono
+    const box = (pt, text) => ({ x0: pt.x - text.length * 3.3 - 8, x1: pt.x + text.length * 3.3 + 8, y0: pt.y - 10, y1: pt.y + 10 });
+    const hits = (a, b) => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
+
+    data.bat.forEach((m) => {
+      const pt = toPx(m);
+      const b = box(pt, String(m.label));
+      const compact = fullBoxes.some((o) => hits(o, b)) || placed.some((o) => Math.hypot(o.x - pt.x, o.y - pt.y) < LABEL_MIN_PX);
+      // ponytail: ponto compacto colado em outro rotulo e omitido (segue na lista de baterias e na ficha de voo)
+      if (compact && placed.some((o) => Math.hypot(o.x - pt.x, o.y - pt.y) < 18)) return;
+      if (!compact) fullBoxes.push(b);
+      placed.push(pt);
+      const safeColor = /^#[0-9a-fA-F]{3,8}$/.test(String(m.color)) ? m.color : '#00d992';
+      L.marker([m.lat, m.lon], {
+        icon: L.divIcon({
+          className: compact ? 'ppr-battery-swap is-compact' : 'ppr-battery-swap',
+          html: `<span style="border-color:${safeColor}">${clean(compact ? (m.index ?? '') : m.label)}</span>`,
+          iconSize: null
+        }),
+        keyboard: false
+      }).bindTooltip(clean(compact ? `${m.label}. ${m.title || ''}` : (m.title || m.label)), { direction: 'top' })
+        .addTo(this.labelLayer);
+    });
+
+    const showAll = this.map.getZoom() >= RC_ALL_ZOOM;
+    data.rc.forEach((lbl) => {
+      const pt = toPx(lbl);
+      if (!showAll && (placed.some((o) => Math.abs(o.x - pt.x) < LABEL_MIN_PX && Math.abs(o.y - pt.y) < LABEL_MIN_PX) ||
+        fullBoxes.some((b) => pt.x > b.x0 && pt.x < b.x1 && pt.y > b.y0 - 8 && pt.y < b.y1 + 8))) return;
+      placed.push(pt);
+      L.marker([lbl.lat, lbl.lon], {
+        icon: L.divIcon({
+          className: lbl.isResume ? 'ppr-rc-label is-resume' : 'ppr-rc-label',
+          html: `<span title="${lbl.isResume ? 'Ponto de retomada (inicia o disparo)' : ''}">${lbl.isResume ? 'R ' : ''}${clean(lbl.text)}</span>`,
+          iconSize: null
+        }),
+        interactive: false,
+        keyboard: false
+      }).addTo(this.labelLayer);
     });
   }
 
+  /** Filtro de grade do mapa: 'all' | 1 | 2. Redesenha com os ultimos dados. */
+  setPassFilter(filter) {
+    this.passFilter = filter === 1 || filter === 2 ? filter : 'all';
+    if (this._lastRender) {
+      this.renderMissionParts(this._lastRender.parts, this._lastRender.options);
+    }
+  }
+
   clearMissionParts() {
+    this._lastRender = null;
+    this._labelData = null;
     this.routeLayer.clearLayers();
+    this.labelLayer.clearLayers();
   }
 
   setHoverMarker(point) {

@@ -2,6 +2,25 @@
 
 Todas as mudancas relevantes do projeto Pilot Pro sao registradas neste arquivo.
 
+## [1.2.0] - 2026-12-02
+
+### Adicionado
+* Dupla 3D Hibrida (`docs/specs/dupla-3d-hibrida.md`): seletor "Perfil 3D" (Hibrido padrao, Obliquo Completo, Nadir Cruzado) com frase de ajuda; em "Avancado", angulo obliquo (-45 a -75, padrao -60) e "Cobrir fachadas externas da borda" com a extensao `+NN m`. O slider global de gimbal some na Dupla 3D.
+* Motor fotogrametrico por grade: leitura em duas colunas (Grade 1 / Grade 2: gimbal, GSD nadir/centro, espacamento, velocidade, intervalo, sobreposicao efetiva, fotos, dataset) com total.
+* Painel "Comparar perfis" (recolhido) com fotos, dataset, tempo e baterias de Grade Simples, Hibrido, Nadir Cruzado e Obliquo Completo; clicar numa linha troca o perfil.
+* Mapa: G1 continua e G2 tracejada (cor = bateria), setas de yaw no meio de cada linha obliqua (direcao da camera, mesma fonte `wp.headingDeg` do WPML), contorno estendido traco-ponto, numeros RC 2 no inicio das linhas, marcadores "Bat. N -> WP X", legenda compacta e filtro Ambas/G1/G2.
+* Grafico de perfil com a faixa da G2 sombreada e trechos com alerta de relevo marcados.
+* Alertas de extensao de borda > 50 m, relevo na direcao da camera (consulta abortavel do terreno no ponto de mira) e corte de bateria fora da fronteira G1/G2.
+* Modal de exportacao: formato "Missao unica + plano de retomada" (padrao) ou "Uma missao por bateria", opcao "Incluir missao de validacao" (`00-validacao.kmz`) e aviso amarelo sem selo de validacao.
+* Ficha de voo imprimivel/celular (bateria, arquivo, WP inicio/fim no RC, grade, gimbal esperado, tempo) com calculadora de retomada (ultimo WP concluido -> WP de retomada, tempo e baterias restantes).
+* Selo "Validado em campo (vN)" por drone com botao "Validei em campo" e nota opcional (`ppr_drone_validations`); nunca bloqueia a exportacao.
+* Campo opcional "Foto media (MB)" no perfil customizado; dataset usa `getAvgPhotoMb`.
+* `tests/ui.test.mjs` (setas de yaw x heading do WPML) e `tests/all.mjs` para rodar todas as suites.
+
+### Modificado
+* Missoes `double_grid` salvas sem `doubleGridProfile` abrem como Nadir Cruzado (comportamento anterior).
+* Tokens de motion (`--ease-out`, `--ease-in-out`), press `scale(0.97)`, entrada de modal com `scale(0.95)` + opacidade, hover so em ponteiro fino e `prefers-reduced-motion` so com fade.
+
 ## [1.1.0] - 2026-11-29
 
 ### Adicionado

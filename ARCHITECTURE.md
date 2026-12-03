@@ -94,13 +94,13 @@ Para manter o codigo facil de ler e testar sem introduzir bundler, a logica sera
 
 * `js/drones.js`: catalogo nativo de aeronaves DJI Fly (sensor, distancia focal, resolucao, velocidade segura, autonomia util) e validacao de perfis customizados.
 * `js/photogrammetry.js`: funcoes puras de calculo de footprint no solo, GSD (cm/px), espacamento entre linhas, distancia entre fotos, selecao automatica do intervalo (2, 3, 4 ou 5s), velocidade exata e alerta de arrasto (rolling shutter).
-* `js/geometry.js`: geracao de linhas de voo para Grade Simples, Grade Dupla (3D) e Corredor Linear, rotacao automatica pela maior aresta, aplicacao de margem/overshoot, conversao KML/GeoJSON e insercao de pontos do Straighten Flight Path.
+* `js/geometry.js`: geracao de linhas de voo para Grade Simples, Grade Dupla (3D, perfis `hybrid` / `full_oblique` / `cross_nadir`) e Corredor Linear, rotacao automatica pela maior aresta, aplicacao de margem/overshoot, conversao KML/GeoJSON e insercao de pontos do Straighten Flight Path.
 * `js/elevation.js`: amostragem de altitude do terreno via tiles PNG Terrarium (decodificacao RGB em canvas) com cache em memoria por tile e fallback automatico para Open-Meteo Elevation API.
 * `js/battery-splitter.js`: calculo de distancia, tempo de voo, fotos estimadas, numero de baterias e fatiamento automatico em missoes parciais respeitando autonomia util e limite de waypoints por arquivo KMZ.
 * `js/wpml-exporter.js`: geracao de XML `wpmz/template.kml` e `wpmz/waylines.wpml` compativeis com DJI Fly e empacotamento via JSZip.
 * `js/map-controller.js`: gerenciamento do mapa Leaflet, troca de camadas, desenho e edicao de poligonos/linhas, marcador de decolagem e renderizacao das rotas coloridas por bateria.
 * `js/profile-chart.js`: renderizacao em SVG/Canvas leve do perfil altimetrico (terreno vs altitude do drone vs altura relativa AGL).
-* `js/storage.js`: CRUD no Supabase para `ppr_missions` e `ppr_drone_profiles`, alem de importacao/exportacao local.
+* `js/storage.js`: CRUD no Supabase para `ppr_missions`, `ppr_drone_profiles` e `ppr_drone_validations` (selo de validacao em campo, upsert por `user_id, drone_key, logic_version`), alem de importacao/exportacao local.
 * `app.js`: orquestrador principal acionado pelo evento `workbench-ready`, conectando estado, controles da interface e modulos acima.
 
 ---
@@ -116,6 +116,7 @@ As politicas RLS das tabelas do Registry nunca devem ser recriadas ou removidas 
 erDiagram
     profiles ||--o{ ppr_missions : cria
     profiles ||--o{ ppr_drone_profiles : cria
+    profiles ||--o{ ppr_drone_validations : valida
 
     ppr_missions {
         uuid id PK
@@ -143,10 +144,22 @@ erDiagram
         numeric max_flight_time_min
         numeric max_safe_speed_ms
         boolean has_mechanical_shutter
+        numeric avg_photo_mb
         timestamptz created_at
         timestamptz updated_at
     }
+
+    ppr_drone_validations {
+        uuid id PK
+        uuid user_id FK
+        text drone_key
+        integer logic_version
+        timestamptz validated_at
+        text note
+    }
 ```
+
+`ppr_missions.flight_params` (jsonb) carrega tambem as chaves da Dupla 3D Hibrida: `doubleGridProfile` (`hybrid` | `full_oblique` | `cross_nadir`; ausente => `cross_nadir`), `obliquePitchDeg`, `coverOuterFacades`, `exportFormat` (`single` | `per_battery`) e `includeValidationMission`. `ppr_drone_profiles.avg_photo_mb` e opcional; `getAvgPhotoMb(drone)` em `js/drones.js` cai em megapixels * 0.5 quando nulo. Migracao em `sql/002_dupla_3d_hibrida.sql`.
 
 ### Seguranca em Camadas (RLS + Filtro Client-Side)
 
@@ -196,8 +209,10 @@ pilot-pro/
 │   └── wpml-exporter.js
 ├── sql/
 │   ├── 001_schema_ppr.sql
+│   ├── 002_dupla_3d_hibrida.sql
 │   └── setup.sql
 ├── tests/
+│   ├── foundation.test.mjs
 │   └── run-tests.mjs
 ├── AGENTS.md
 ├── ARCHITECTURE.md

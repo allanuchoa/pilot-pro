@@ -38,6 +38,14 @@
   --radius-md: 8px;
   --radius-pill: 9999px;
   --sidebar-width: 360px;
+
+  /* Motion (emilkowalski): nunca ease-in; so transform/opacity */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --dur-press: 160ms;
+  --dur-segmented: 180ms;
+  --dur-collapsible: 220ms;
+  --dur-modal-in: 240ms;
 }
 
 *,
@@ -815,11 +823,18 @@ body {
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
-  transition: background-color 0.15s ease, color 0.15s ease;
+  transition: background-color var(--dur-segmented) var(--ease-out), color var(--dur-segmented) var(--ease-out),
+    border-color var(--dur-segmented) var(--ease-out), transform var(--dur-press) var(--ease-out);
 }
 
-.segmented-btn:hover {
-  color: var(--color-text);
+.segmented-btn:active {
+  transform: scale(0.97);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .segmented-btn:hover {
+    color: var(--color-text);
+  }
 }
 
 .segmented-btn.is-active {
@@ -1038,7 +1053,7 @@ body {
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform var(--dur-press) var(--ease-out);
 }
 
 .btn:disabled {
@@ -1545,5 +1560,473 @@ body {
 
   .export-summary-grid {
     grid-template-columns: 1fr 1fr;
+  }
+}
+
+/* ==========================================================================
+   Dupla 3D Hibrida: perfil, colapsaveis, leitura em duas colunas, comparador
+   ========================================================================== */
+
+.profile-help {
+  margin: 6px 0 0;
+  font-size: 11px;
+  color: var(--color-text-muted);
+}
+
+.collapsible {
+  margin-top: 8px;
+  border: 1px solid var(--color-hairline);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-canvas);
+}
+
+.collapsible > summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 8px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--color-text-muted);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.collapsible > summary::-webkit-details-marker {
+  display: none;
+}
+
+.collapsible > summary::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform var(--dur-collapsible) var(--ease-out);
+}
+
+.collapsible[open] > summary::before {
+  transform: rotate(45deg);
+}
+
+.collapsible-body {
+  padding: 4px 10px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.collapsible[open] > .collapsible-body {
+  animation: ppr-reveal var(--dur-collapsible) var(--ease-out);
+}
+
+@keyframes ppr-reveal {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: none; }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .collapsible > summary:hover {
+    color: var(--color-text);
+  }
+}
+
+.dual-readout {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dual-table,
+.sheet-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+}
+
+.dual-table th,
+.dual-table td {
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--color-hairline);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.dual-table thead th {
+  font-family: var(--font-sans);
+  font-size: 10px;
+  text-transform: uppercase;
+  color: var(--color-text-subtle);
+  font-weight: 600;
+}
+
+.dual-table tbody th {
+  text-align: left;
+  font-family: var(--font-sans);
+  font-weight: 500;
+  color: var(--color-text-muted);
+}
+
+.dual-table td {
+  color: var(--color-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.compare-table {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.compare-row {
+  appearance: none;
+  display: grid;
+  grid-template-columns: 1.6fr 0.8fr 1fr 1fr 0.5fr;
+  gap: 4px;
+  align-items: center;
+  width: 100%;
+  padding: 6px 8px;
+  background: transparent;
+  border: 1px solid var(--color-hairline);
+  border-radius: 4px;
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: border-color var(--dur-segmented) var(--ease-out), transform var(--dur-press) var(--ease-out);
+}
+
+.compare-row > span:first-child {
+  text-align: left;
+  font-family: var(--font-sans);
+}
+
+.compare-row:active {
+  transform: scale(0.97);
+}
+
+.compare-row.is-active {
+  border-color: var(--color-primary);
+  background-color: var(--color-primary-bg);
+  color: var(--color-primary);
+}
+
+.compare-head {
+  border-color: transparent;
+  cursor: default;
+  font-family: var(--font-sans);
+  font-size: 10px;
+  text-transform: uppercase;
+  color: var(--color-text-subtle);
+}
+
+.compare-head:active {
+  transform: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .compare-row:not(.compare-head):hover {
+    border-color: var(--color-text-muted);
+  }
+}
+
+/* Selo de validacao em campo */
+.validation-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.validation-row .btn {
+  margin-left: auto;
+}
+
+.badge-mono.is-valid {
+  color: var(--color-primary);
+  border-color: var(--color-primary);
+  background-color: var(--color-primary-bg);
+}
+
+.badge-mono.is-error {
+  color: var(--color-warning);
+  border-color: var(--color-warning);
+}
+
+.btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+/* Modal de exportacao: formato */
+.export-format {
+  border: 1px solid var(--color-hairline);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.export-format legend {
+  padding: 0 4px;
+}
+
+.radio-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.radio-row input {
+  accent-color: var(--color-primary);
+  margin-top: 2px;
+}
+
+.radio-row small {
+  color: var(--color-text-subtle);
+}
+
+/* Ficha de voo */
+.sheet-table-wrap {
+  overflow-x: auto;
+}
+
+.sheet-table th,
+.sheet-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--color-hairline);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.sheet-table th {
+  font-family: var(--font-sans);
+  font-size: 10px;
+  text-transform: uppercase;
+  color: var(--color-text-subtle);
+}
+
+.sheet-note,
+.sheet-table td.sheet-note {
+  color: var(--color-warning);
+  white-space: normal;
+}
+
+.resume-calc {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Entrada de modal: scale(0.95) + opacity; saida instantanea (mais rapida que a entrada) */
+.modal-backdrop:not([hidden]) {
+  animation: ppr-fade var(--dur-modal-in) var(--ease-out);
+}
+
+.modal-backdrop:not([hidden]) > .modal-card {
+  animation: ppr-pop var(--dur-modal-in) var(--ease-out);
+}
+
+@keyframes ppr-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes ppr-pop {
+  from { opacity: 0; transform: scale(0.95); }
+  to { opacity: 1; transform: none; }
+}
+
+/* Mapa: legenda compacta, filtro de grade, setas de yaw, numeros RC e trocas de bateria */
+.map-pass-legend {
+  position: absolute;
+  left: 12px;
+  bottom: 64px;
+  z-index: 470;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  max-width: 230px;
+  background-color: var(--color-surface-overlay);
+  border: 1px solid var(--color-hairline);
+  border-radius: var(--radius-md);
+}
+
+.segmented-compact .segmented-btn {
+  min-height: 26px;
+  padding: 2px 6px;
+  font-size: 11px;
+}
+
+.legend-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  font-size: 10px;
+  color: var(--color-text-muted);
+}
+
+.legend-list li {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.legend-swatch {
+  display: inline-block;
+  width: 16px;
+  height: 0;
+  border-top: 2px solid var(--color-text);
+}
+
+.legend-dashed {
+  border-top-style: dashed;
+}
+
+.legend-dashdot {
+  border-top: 1px dashed var(--color-text-muted);
+}
+
+.legend-arrow {
+  color: var(--color-text);
+  font-size: 12px;
+  line-height: 1;
+}
+
+.legend-rc,
+.ppr-rc-label span {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 600;
+  color: #101010;
+  background-color: #f4f4f5;
+  border-radius: 3px;
+  padding: 0 3px;
+}
+
+.ppr-yaw-arrow-icon,
+.ppr-rc-label,
+.ppr-battery-swap {
+  background: transparent;
+  border: none;
+}
+
+.ppr-rc-label span {
+  display: inline-block;
+  transform: translate(-50%, -140%);
+  white-space: nowrap;
+}
+
+.ppr-rc-label.is-resume span {
+  background-color: var(--color-warning);
+}
+
+.ppr-battery-swap span {
+  display: inline-block;
+  transform: translate(-50%, -50%);
+  white-space: nowrap;
+  padding: 2px 6px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--color-text);
+  background-color: var(--color-surface-overlay);
+  border: 1.5px solid var(--color-primary);
+  border-radius: var(--radius-pill);
+}
+
+.ppr-battery-swap.is-compact span {
+  min-width: 18px;
+  padding: 1px 4px;
+  font-size: 9px;
+  text-align: center;
+}
+
+@media (max-width: 1023px) {
+  .map-pass-legend {
+    bottom: 120px;
+  }
+
+  .segmented-compact .segmented-btn {
+    min-height: 36px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .segmented-btn,
+  .compare-row,
+  .btn,
+  .collapsible > summary::before {
+    transition: opacity 0.15s ease;
+  }
+
+  .segmented-btn:active,
+  .compare-row:active,
+  .btn:active:not(:disabled) {
+    transform: none;
+  }
+
+  .collapsible[open] > .collapsible-body,
+  .modal-backdrop:not([hidden]),
+  .modal-backdrop:not([hidden]) > .modal-card {
+    animation: ppr-fade 0.15s linear;
+  }
+}
+
+/* Impressao da ficha de voo */
+@media print {
+  html,
+  body {
+    height: auto;
+    overflow: visible;
+    background: #ffffff;
+    color: #000000;
+  }
+
+  body > *:not(#modal-flight-sheet) {
+    display: none !important;
+  }
+
+  #modal-flight-sheet {
+    position: static;
+    background: none;
+    padding: 0;
+    animation: none;
+  }
+
+  #modal-flight-sheet .modal-card {
+    max-width: none;
+    max-height: none;
+    border: none;
+    background: #ffffff;
+    animation: none;
+  }
+
+  #modal-flight-sheet .modal-header,
+  #modal-flight-sheet .modal-body {
+    background: #ffffff;
+    color: #000000;
+    overflow: visible;
+  }
+
+  .sheet-table th,
+  .sheet-table td,
+  #flight-sheet-meta {
+    color: #000000;
+    border-color: #999999;
+  }
+
+  .no-print {
+    display: none !important;
   }
 }
