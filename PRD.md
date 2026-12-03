@@ -70,7 +70,10 @@ Os valores de autonomia util ja descontam margem conservadora de seguranca para 
 * **Descricao**: suportar tres padroes geometricos de mapeamento desde a primeira versao.
 * **Regras**:
   * **Grade Simples (Poligono)**: linhas paralelas em vai-e-vem (boustrophedon) cobrindo o poligono desenhado ou importado.
-  * **Grade Dupla (3D)**: duas grades ortogonais (angulo principal + angulo principal somado a 90 graus) sobre o mesmo poligono, ideal para reconstrucao 3D e fachadas/telhados complexos.
+  * **Grade Dupla (3D)**: duas grades ortogonais (angulo principal + angulo principal somado a 90 graus) sobre o mesmo poligono, ideal para reconstrucao 3D e fachadas/telhados complexos. Tres perfis (`flight_params.doubleGridProfile`, spec `docs/specs/dupla-3d-hibrida.md`):
+    * `hybrid` (padrao para missoes novas): G1 nadir (-90) + G2 obliqua com camera na diagonal (yaw = azimute da linha + 45).
+    * `full_oblique`: G1 e G2 obliquas com o mesmo angulo, camera para frente (`followWayline`).
+    * `cross_nadir`: G1 e G2 nadir (comportamento antigo). Missao salva sem `doubleGridProfile` abre como `cross_nadir`.
   * **Corredor Linear (Estradas e Linhas)**: usuario desenha ou importa uma polilinha e define a largura total da faixa (em metros); o app gera passadas paralelas ao eixo central cobrindo toda a largura configurada com a sobreposicao lateral informada.
 
 ### RF05: Motor Fotogrametrico e Calculo Bidirecional
@@ -139,6 +142,8 @@ Os valores de autonomia util ja descontam margem conservadora de seguranca para 
   * Gaveta/modal "Minhas Missoes": listar planos salvos do usuario ordenados por `updated_at DESC`, com busca por nome e acoes de abrir, duplicar e excluir (com confirmacao).
   * Salvamento grava nome, tipo de missao, `drone_key`, geometria da area em GeoJSON, ponto de decolagem, todos os parametros de voo e resumo das metricas.
   * Perfis de drone customizados salvos em `ppr_drone_profiles` aparecem junto ao catalogo padrao no seletor de aeronave.
+  * Novas chaves em `flight_params` (jsonb, sem migracao): `doubleGridProfile` (`'hybrid'|'full_oblique'|'cross_nadir'`), `obliquePitchDeg` (padrao -60, faixa [-75, -45]), `coverOuterFacades` (padrao true), `exportFormat` (`'single'|'per_battery'`), `includeValidationMission`.
+  * Selo "validado em campo" por drone e `GIMBAL_YAW_LOGIC_VERSION`, salvo em `ppr_drone_validations` (sincroniza celular e PC). Nunca bloqueia exportacao.
 
 ### RF13: Estados de Interface e Resiliencia
 * **Descricao**: toda operacao assincrona (listagem de missoes, consulta de elevacao, salvamento) implementa os 4 estados obrigatorios: Loading, Empty, Error e Success.
@@ -184,10 +189,20 @@ Os scripts SQL devem ser re-executaveis (`CREATE TABLE IF NOT EXISTS`, `DROP POL
 * `max_flight_time_min` (`numeric(5,1)`, NOT NULL)
 * `max_safe_speed_ms` (`numeric(4,1)`, NOT NULL)
 * `has_mechanical_shutter` (`boolean`, NOT NULL, default `false`)
+* `avg_photo_mb` (`numeric(6,2)`, NULL; tamanho medio da foto em MB; nulo => megapixels * 0.5) - `sql/002_dupla_3d_hibrida.sql`
 * `created_at` (`timestamptz`, default `now()`)
 * `updated_at` (`timestamptz`, default `now()`)
 
-### Politica RLS Padrao (aplicada a ambas as tabelas)
+### Tabela `public.ppr_drone_validations` (`sql/002_dupla_3d_hibrida.sql`)
+* `id` (`uuid`, PK, default `gen_random_uuid()`)
+* `user_id` (`uuid`, NOT NULL, FK para `public.profiles(id)` ON DELETE CASCADE)
+* `drone_key` (`text`, NOT NULL)
+* `logic_version` (`integer`, NOT NULL; valor de `GIMBAL_YAW_LOGIC_VERSION` validado)
+* `validated_at` (`timestamptz`, default `now()`)
+* `note` (`text`, NULL)
+* UNIQUE (`user_id`, `drone_key`, `logic_version`)
+
+### Politica RLS Padrao (aplicada a todas as tabelas `ppr_`)
 Usuario autenticado (`auth.uid() = user_id`) com registro ativo em `public.user_applications` ligado a `public.applications` onde `slug = 'pilot-pro'` e `is_active = true`.
 
 ---

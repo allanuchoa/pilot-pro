@@ -2,6 +2,34 @@
 
 const VALID_FINISH_ACTIONS = new Set(['goHome', 'noAction', 'autoLand']);
 
+/**
+ * Versao da logica de gimbal/yaw por waypoint. Suba quando a serializacao de pitch/heading mudar:
+ * o selo "validado em campo" (D7c) vale so para a versao atual.
+ */
+export const GIMBAL_YAW_LOGIC_VERSION = 1;
+
+/** Numeracao exibida no RC 2 (1-based, por arquivo KMZ). Use em TODA exibicao de numero de WP. */
+export function toRcNumber(fileWaypointIndex) {
+  return Number(fileWaypointIndex) + 1;
+}
+
+function clampPitch(value) {
+  return Math.max(-90, Math.min(0, Number(value)));
+}
+
+function clampInterval(value) {
+  return Math.max(2, Math.min(5, Math.round(Number(value))));
+}
+
+/** Azimute 0..360 (norte=0, horario) => faixa WPML [-180, 180). */
+export function toWpmlHeadingAngle(headingDeg) {
+  return ((((Number(headingDeg) % 360) + 540) % 360) - 180);
+}
+
+function isFixedHeading(wp) {
+  return wp?.headingMode === 'fixedPerPoint' && Number.isFinite(wp.headingDeg);
+}
+
 function escapeXml(value) {
   return String(value ?? '')
     .replace(/&/g, '&amp;')
@@ -43,8 +71,8 @@ function normalizeConfig(config = {}) {
     10,
     Number(config.takeOffSecurityHeight ?? Math.min(Math.max(20, altitudeAglM * 0.5), 50))
   );
-  const gimbalPitchDeg = Math.max(-90, Math.min(0, Number(config.gimbalPitchDeg ?? -90)));
-  const intervalS = Math.max(2, Math.min(5, Math.round(Number(config.intervalS ?? 3))));
+  const gimbalPitchDeg = clampPitch(config.gimbalPitchDeg ?? -90);
+  const intervalS = clampInterval(config.intervalS ?? 3);
   const triggerMode = config.triggerMode === 'manual' ? 'manual' : 'wpml';
   const straightenFlightPath = config.straightenFlightPath !== false;
   const missionName = String(config.missionName || 'Missao Pilot Pro').trim() || 'Missao Pilot Pro';
@@ -119,6 +147,17 @@ export function buildTemplateKml(part, config = {}) {
     `      <wpml:globalHeight>${fmtNum(cfg.altitudeAglM, 2)}</wpml:globalHeight>`,
     `      <wpml:globalWaypointTurnMode>${globalTurnMode}</wpml:globalWaypointTurnMode>`,
     '      <wpml:gimbalPitchMode>usePointSetting</wpml:gimbalPitchMode>',
+    // Global coerente com o padrao; pontos fixedPerPoint sobrescrevem no waylines.wpml.
+    // So emitido quando ha heading por ponto, para manter a saida nadir identica.
+    ...(part.waypoints.some(isFixedHeading)
+      ? [
+          '      <wpml:globalWaypointHeadingParam>',
+          '        <wpml:waypointHeadingMode>followWayline</wpml:waypointHeadingMode>',
+          '        <wpml:waypointHeadingAngle>0</wpml:waypointHeadingAngle>',
+          '        <wpml:waypointHeadingPathMode>followBadArc</wpml:waypointHeadingPathMode>',
+          '      </wpml:globalWaypointHeadingParam>'
+        ]
+      : []),
     '    </Folder>',
     '  </Document>',
     '</kml>'
@@ -172,6 +211,7 @@ export function buildWaylinesWpml(part, config = {}) {
 
   let actionGroupId = 0;
   let shootingActive = false;
+  let activeIntervalS = null;
 
   const placemarks = waypoints.map((wp, idx) => {
     const lon = Number(wp.lon);
@@ -197,8 +237,13 @@ export function buildWaylinesWpml(part, config = {}) {
     const actionBlocks = [];
     if (cfg.triggerMode === 'wpml') {
       const isLast = idx === waypoints.length - 1;
-      const shouldStart = !isLast && (wp.isMappingStart === true || (idx === 0 && !shootingActive));
-      const shouldStop = (wp.isMappingEnd === true || isLast) && shootingActive;
+      const wpIntervalS = Number.isFinite(wp.intervalS) ? clampInterval(wp.intervalS) : cfg.intervalS;
+      // Troca de intervalo (ex.: primeira linha da Grade 2) reinicia o disparo com o novo intervalo.
+      // resumeShotStart (retomada no meio da linha): para+reinicia, sem disparo duplo em voo continuo.
+      const intervalChanged = shootingActive
+        && ((wp.role === 'line_start' && wpIntervalS !== activeIntervalS) || wp.resumeShotStart === true);
+      const shouldStart = !isLast && (wp.isMappingStart === true || intervalChanged || (idx === 0 && !shootingActive));
+      const shouldStop = (wp.isMappingEnd === true || isLast || intervalChanged) && shootingActive;
 
       if (shouldStop) {
         actionBlocks.push(buildActionGroupXml(actionGroupId, idx, 'stopTimeIntervalShot', cfg.intervalS));
@@ -207,11 +252,25 @@ export function buildWaylinesWpml(part, config = {}) {
       }
 
       if (shouldStart && !shootingActive) {
-        actionBlocks.push(buildActionGroupXml(actionGroupId, idx, 'startTimeIntervalShot', cfg.intervalS));
+        actionBlocks.push(buildActionGroupXml(actionGroupId, idx, 'startTimeIntervalShot', wpIntervalS));
         actionGroupId += 1;
         shootingActive = true;
+        activeIntervalS = wpIntervalS;
       }
     }
+
+    // fixedPerPoint => smoothTransition (doc DJI WPML common-element): yaw alvo em [-180, 180],
+    // interpolado ate o yaw do proximo ponto pelo menor arco (followBadArc).
+    const headingLines = isFixedHeading(wp)
+      ? [
+          '          <wpml:waypointHeadingMode>smoothTransition</wpml:waypointHeadingMode>',
+          `          <wpml:waypointHeadingAngle>${fmtNum(toWpmlHeadingAngle(wp.headingDeg), 2)}</wpml:waypointHeadingAngle>`
+        ]
+      : [
+          '          <wpml:waypointHeadingMode>followWayline</wpml:waypointHeadingMode>',
+          '          <wpml:waypointHeadingAngle>0</wpml:waypointHeadingAngle>'
+        ];
+    const pitchDeg = Number.isFinite(wp.gimbalPitchDeg) ? clampPitch(wp.gimbalPitchDeg) : cfg.gimbalPitchDeg;
 
     const lines = [
       '      <Placemark>',
@@ -222,8 +281,7 @@ export function buildWaylinesWpml(part, config = {}) {
       `        <wpml:executeHeight>${fmtNum(executeHeight, 2)}</wpml:executeHeight>`,
       `        <wpml:waypointSpeed>${fmtNum(waypointSpeed, 2)}</wpml:waypointSpeed>`,
       '        <wpml:waypointHeadingParam>',
-      '          <wpml:waypointHeadingMode>followWayline</wpml:waypointHeadingMode>',
-      '          <wpml:waypointHeadingAngle>0</wpml:waypointHeadingAngle>',
+      ...headingLines,
       '          <wpml:waypointHeadingPathMode>followBadArc</wpml:waypointHeadingPathMode>',
       '        </wpml:waypointHeadingParam>',
       '        <wpml:waypointTurnParam>',
@@ -231,7 +289,7 @@ export function buildWaylinesWpml(part, config = {}) {
       '          <wpml:waypointTurnDampingDist>0</wpml:waypointTurnDampingDist>',
       '        </wpml:waypointTurnParam>',
       `        <wpml:useStraightLine>${useStraightLine}</wpml:useStraightLine>`,
-      `        <wpml:gimbalPitchAngle>${fmtNum(cfg.gimbalPitchDeg, 1)}</wpml:gimbalPitchAngle>`
+      `        <wpml:gimbalPitchAngle>${fmtNum(pitchDeg, 1)}</wpml:gimbalPitchAngle>`
     ];
 
     if (actionBlocks.length > 0) {
@@ -281,10 +339,10 @@ export async function exportSinglePartKmz(part, config = {}, JSZipImpl = globalT
   }
 
   const cfg = normalizeConfig(config);
-  const slug = slugifyMissionName(config.fileSlug || cfg.missionName);
-  const isPartNumbered = Boolean(config.forcePartSuffix) || Number(config.totalParts ?? 1) > 1;
+  const slug = slugifyMissionName(part.fileSlug || config.fileSlug || cfg.missionName);
+  const isPartNumbered = !part.fileSlug && (Boolean(config.forcePartSuffix) || Number(config.totalParts ?? 1) > 1);
   const partNum = Number(part.partIndex ?? 1);
-  const filename = isPartNumbered ? `${slug}_parte${partNum}.kmz` : `${slug}.kmz`;
+  const filename = isPartNumbered ? `${slug}_${config.partFileLabel || 'parte'}${partNum}.kmz` : `${slug}.kmz`;
 
   const templateKml = buildTemplateKml(part, cfg);
   const waylinesWpml = buildWaylinesWpml(part, cfg);
@@ -308,8 +366,10 @@ export async function exportSinglePartKmz(part, config = {}, JSZipImpl = globalT
 
 /**
  * Exporta 1 parte diretamente como .kmz unico ou N partes como .zip contendo <slug>_parte1.kmz..N.
- * @param {Array<object>} parts Partes da missao
+ * @param {Array<object>} parts Partes da missao (por bateria) ou `plan.files` de planSingleMission
  * @param {object} [config={}] Configuracoes de exportacao
+ * @param {'per_battery'|'single'} [config.exportFormat='per_battery'] 'single' nomeia os arquivos <slug>_arquivoN.kmz
+ * @param {object} [config.validationPart] Parte de buildValidationMission, incluida como 00-validacao.kmz
  * @param {Function} [JSZipImpl=globalThis.JSZip] Construtor JSZip
  * @returns {Promise<{filename: string, isMultiPart: boolean, partCount: number, mimeType: string, data: Uint8Array, blob: Blob|null, files: Array<object>}>}
  */
@@ -323,8 +383,12 @@ export async function exportMissionPackage(parts, config = {}, JSZipImpl = globa
 
   const cfg = normalizeConfig(config);
   const slug = slugifyMissionName(config.fileSlug || cfg.missionName);
+  const partFileLabel = config.exportFormat === 'single' ? 'arquivo' : 'parte';
+  const validationPart = config.validationPart
+    ? { ...config.validationPart, fileSlug: config.validationPart.fileSlug || '00-validacao' }
+    : null;
 
-  if (parts.length === 1) {
+  if (parts.length === 1 && !validationPart) {
     const single = await exportSinglePartKmz(
       parts[0],
       { ...cfg, fileSlug: slug, totalParts: 1, forcePartSuffix: false },
@@ -345,11 +409,27 @@ export async function exportMissionPackage(parts, config = {}, JSZipImpl = globa
   const bundleZip = new JSZipImpl();
   const files = [];
 
+  if (validationPart) {
+    const kmz = await exportSinglePartKmz(validationPart, { ...cfg, fileSlug: slug }, JSZipImpl);
+    bundleZip.file(kmz.filename, kmz.data);
+    files.push(kmz);
+  }
+
   for (let i = 0; i < parts.length; i += 1) {
     const part = { ...parts[i], partIndex: parts[i].partIndex ?? (i + 1) };
     const kmz = await exportSinglePartKmz(
       part,
-      { ...cfg, fileSlug: slug, totalParts: parts.length, forcePartSuffix: true },
+      {
+        ...cfg,
+        fileSlug: slug,
+        totalParts: parts.length,
+        forcePartSuffix: true,
+        partFileLabel,
+        // Missao unica: arquivo intermediario que termina em voo paira (noAction) ate o piloto carregar o proximo.
+        ...(config.exportFormat === 'single' && i < parts.length - 1 && part.endsInFlight !== false
+          ? { finishAction: 'noAction' }
+          : {})
+      },
       JSZipImpl
     );
     bundleZip.file(kmz.filename, kmz.data);

@@ -21,6 +21,7 @@ function roundTo(value, decimals = 4) {
  * @param {'auto'|2|3|4|5|'2'|'3'|'4'|'5'} [params.intervalMode='auto'] Modo de selecao de intervalo
  * @param {number} [params.shutterDenominator=500] Velocidade do obturador 1/x s
  * @param {boolean} [params.limitToBlurFree=false] Trava a velocidade no maximo sem motion blur
+ * @param {number} [params.gimbalPitchDeg=-90] Pitch do gimbal; fora do nadir o footprint cresce por 1/cos(theta)
  * @returns {object}
  */
 export function calculatePhotogrammetry(drone, params = {}) {
@@ -65,12 +66,17 @@ export function calculatePhotogrammetry(drone, params = {}) {
   const frontOverlap = frontOverlapPct / 100;
   const sideOverlap = sideOverlapPct / 100;
 
-  // Cobertura no solo (footprint)
-  const widthM = altitudeM * (sensorW / focal);
-  const heightM = altitudeM * (sensorH / focal);
+  // Obliqua: theta = 90 - |pitch| (graus fora do nadir); distancia inclinada = H / cos(theta)
+  const pitchRaw = Number(params.gimbalPitchDeg ?? -90);
+  const thetaDeg = Math.min(80, Math.max(0, 90 - Math.abs(Number.isFinite(pitchRaw) ? pitchRaw : -90)));
+  const slantFactor = 1 / Math.cos((thetaDeg * Math.PI) / 180);
 
-  // GSD (cm/px)
-  const gsdCm = (widthM / imageW) * 100;
+  // GSD nadir (cm/px): pior caso, usado no motion blur
+  const gsdCm = ((altitudeM * (sensorW / focal)) / imageW) * 100;
+
+  // Cobertura no solo (footprint) corrigida pela distancia inclinada
+  const widthM = altitudeM * (sensorW / focal) * slantFactor;
+  const heightM = altitudeM * (sensorH / focal) * slantFactor;
 
   // Espacamento entre linhas (cross-track) e passo frontal (along-track)
   const lineSpacingM = widthM * (1 - sideOverlap);
@@ -205,6 +211,9 @@ export function calculatePhotogrammetry(drone, params = {}) {
       heightM: roundTo(heightM, 4)
     },
     gsdCm: roundTo(gsdCm, 4),
+    gsdCenterCm: roundTo(gsdCm * slantFactor, 4),
+    thetaDeg: roundTo(thetaDeg, 4),
+    slantFactor: roundTo(slantFactor, 6),
     lineSpacingM: roundTo(lineSpacingM, 4),
     photoDistanceM: roundTo(photoDistanceM, 4),
     intervalS,

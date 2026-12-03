@@ -256,6 +256,72 @@ export function computeRelativeAltitudes(
   };
 }
 
+/** Alerta de relevo na obliqua quando |terreno na mira - terreno sob o drone| > ratio * H. Calibravel em campo. */
+export const RELIEF_ALERT_RATIO = 0.15;
+
+/**
+ * Pontos de mira (centro da foto) dos waypoints obliquos: H * tan(theta) a frente no headingDeg,
+ * theta = 90 - |gimbalPitchDeg|. Waypoints nadir ou sem headingDeg sao ignorados.
+ * @param {Array<{ lat: number, lon: number, gimbalPitchDeg?: number, headingDeg?: number|null }>} waypoints
+ * @param {number} altitudeM Altura AGL (H)
+ * @returns {Array<{ index: number, lat: number, lon: number, lookLat: number, lookLon: number, distanceM: number }>}
+ *   index = posicao no array de entrada
+ */
+export function computeLookPoints(waypoints, altitudeM) {
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const out = [];
+  (waypoints || []).forEach((wp, index) => {
+    const pitch = Number(wp?.gimbalPitchDeg ?? -90);
+    const heading = wp?.headingDeg;
+    const thetaDeg = 90 - Math.abs(pitch);
+    if (heading == null || !Number.isFinite(Number(heading)) || thetaDeg <= 0) return;
+    const distanceM = altitudeM * Math.tan(toRad(thetaDeg));
+    const h = toRad(Number(heading));
+    out.push({
+      index,
+      lat: wp.lat,
+      lon: wp.lon,
+      lookLat: wp.lat + ((distanceM * Math.cos(h)) / EARTH_RADIUS_M) * (180 / Math.PI),
+      lookLon: wp.lon + ((distanceM * Math.sin(h)) / (EARTH_RADIUS_M * Math.cos(toRad(wp.lat)))) * (180 / Math.PI),
+      distanceM,
+    });
+  });
+  return out;
+}
+
+/**
+ * Avalia o relevo na direcao da camera (D11).
+ * @param {Array<{ index: number, droneGroundM: number, lookGroundM: number }>} samples
+ *   terreno sob o drone e no ponto de mira (index = mesmo de computeLookPoints)
+ * @param {number} altitudeM Altura AGL (H)
+ * @param {number} [ratio=RELIEF_ALERT_RATIO]
+ * @returns {{ maxDeltaM: number, maxDeltaPct: number, flaggedWaypointIndexes: number[],
+ *   alert: { level: 'warning', code: 'OBLIQUE_RELIEF', message: string } | null }}
+ */
+export function evaluateObliqueRelief(samples, altitudeM, ratio = RELIEF_ALERT_RATIO) {
+  let maxDeltaM = 0;
+  const flaggedWaypointIndexes = [];
+  for (const s of samples || []) {
+    const delta = Math.abs(Number(s.lookGroundM) - Number(s.droneGroundM));
+    if (!Number.isFinite(delta)) continue;
+    if (delta > maxDeltaM) maxDeltaM = delta;
+    if (delta > ratio * altitudeM) flaggedWaypointIndexes.push(s.index);
+  }
+  const maxDeltaPct = altitudeM > 0 ? (maxDeltaM / altitudeM) * 100 : 0;
+  return {
+    maxDeltaM: Math.round(maxDeltaM * 10) / 10,
+    maxDeltaPct: Math.round(maxDeltaPct * 10) / 10,
+    flaggedWaypointIndexes,
+    alert: flaggedWaypointIndexes.length
+      ? {
+          level: 'warning',
+          code: 'OBLIQUE_RELIEF',
+          message: `Relevo na direcao da camera: terreno no centro da foto difere ate ${maxDeltaM.toFixed(1)} m (${maxDeltaPct.toFixed(0)}% de H) do terreno sob o drone em ${flaggedWaypointIndexes.length} ponto(s). Escala/GSD da obliqua variam nesse trecho.`,
+        }
+      : null,
+  };
+}
+
 /**
  * Limpa o cache em memoria de tiles Terrarium.
  */

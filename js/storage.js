@@ -1,5 +1,6 @@
 const MISSIONS_TABLE = 'ppr_missions';
 const DRONE_PROFILES_TABLE = 'ppr_drone_profiles';
+const DRONE_VALIDATIONS_TABLE = 'ppr_drone_validations';
 const VALID_MISSION_TYPES = new Set(['grid', 'double_grid', 'corridor']);
 
 function assertClientAndUser(supabaseClient, userId) {
@@ -91,6 +92,12 @@ function sanitizeDronePayload(userId, profile) {
     throw new Error('Parametros fisicos do perfil de drone devem ser numeros positivos.');
   }
 
+  const rawAvg = profile.avg_photo_mb;
+  const avgPhotoMb = rawAvg === null || rawAvg === undefined || rawAvg === '' ? null : Number(rawAvg);
+  if (avgPhotoMb !== null && (!Number.isFinite(avgPhotoMb) || avgPhotoMb <= 0)) {
+    throw new Error('Tamanho medio da foto (avg_photo_mb) deve ser numero positivo.');
+  }
+
   return {
     user_id: userId,
     name,
@@ -101,6 +108,7 @@ function sanitizeDronePayload(userId, profile) {
     image_height_px: imageHeightPx,
     max_flight_time_min: maxFlightTimeMin,
     max_safe_speed_ms: maxSafeSpeedMs,
+    avg_photo_mb: avgPhotoMb,
     has_mechanical_shutter: Boolean(profile.has_mechanical_shutter)
   };
 }
@@ -277,4 +285,58 @@ export async function deleteCustomDrone(supabaseClient, userId, profileId) {
   }
 
   return true;
+}
+
+export async function listDroneValidations(supabaseClient, userId) {
+  assertClientAndUser(supabaseClient, userId);
+
+  const { data, error } = await supabaseClient
+    .from(DRONE_VALIDATIONS_TABLE)
+    .select('*')
+    .eq('user_id', userId)
+    .order('validated_at', { ascending: false });
+
+  if (error) {
+    throw error;
+  }
+
+  return Array.isArray(data) ? data : [];
+}
+
+export async function saveDroneValidation(supabaseClient, userId, validation) {
+  assertClientAndUser(supabaseClient, userId);
+
+  const droneKey = typeof validation?.drone_key === 'string' ? validation.drone_key.trim() : '';
+  if (!droneKey) {
+    throw new Error('Chave do drone (drone_key) obrigatoria.');
+  }
+
+  const logicVersion = Number(validation.logic_version);
+  if (!Number.isInteger(logicVersion) || logicVersion <= 0) {
+    throw new Error('Versao da logica (logic_version) deve ser inteiro positivo.');
+  }
+
+  const note = typeof validation.note === 'string' ? validation.note.trim() : '';
+
+  // upsert sem .eq(): o filtro de dono e o proprio user_id no payload + RLS WITH CHECK
+  const { data, error } = await supabaseClient
+    .from(DRONE_VALIDATIONS_TABLE)
+    .upsert(
+      {
+        user_id: userId,
+        drone_key: droneKey,
+        logic_version: logicVersion,
+        validated_at: new Date().toISOString(),
+        note: note || null
+      },
+      { onConflict: 'user_id,drone_key,logic_version' }
+    )
+    .select()
+    .single();
+
+  if (error) {
+    throw error;
+  }
+
+  return data;
 }

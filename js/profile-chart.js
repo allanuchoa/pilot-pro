@@ -77,7 +77,9 @@ function findNearestPointIndex(points, targetDistance) {
  * @param {{
  *   minClearanceWarningM?: number,
  *   onHoverPoint?: (point: object | null) => void,
- *   height?: number
+ *   height?: number,
+ *   shadePassIndex?: number,
+ *   flaggedIndexes?: Set<number>
  * }} [options]
  * @returns {{ destroy: () => void }}
  */
@@ -170,6 +172,40 @@ export function renderElevationProfile(containerEl, profilePoints, options = {})
       fill: '#101010',
     })
   );
+
+  // Faixa da Grade 2 sombreada (Dupla 3D)
+  const shadePass = options.shadePassIndex;
+  if (shadePass) {
+    const inPass = profilePoints.filter((pt) => pt.passIndex === shadePass);
+    if (inPass.length >= 2) {
+      const x0 = scaleX(inPass[0].distanceM);
+      const x1 = scaleX(inPass[inPass.length - 1].distanceM);
+      svg.appendChild(createSvgEl('rect', {
+        x: x0.toFixed(1), y: pad.top, width: Math.max(1, x1 - x0).toFixed(1), height: plotH,
+        fill: '#38bdf8', 'fill-opacity': 0.07,
+      }));
+      const tag = createSvgEl('text', {
+        x: (x0 + 4).toFixed(1), y: pad.top + 10, fill: '#38bdf8', 'font-size': 10, 'font-family': 'var(--font-mono)',
+      });
+      tag.textContent = `G${shadePass}`;
+      svg.appendChild(tag);
+    }
+  }
+
+  // Trechos com alerta de relevo na direcao da camera (D11): faixa laranja no topo do grafico
+  const flagged = options.flaggedIndexes instanceof Set ? options.flaggedIndexes : null;
+  if (flagged && flagged.size > 0) {
+    profilePoints.forEach((pt, i) => {
+      if (!flagged.has(i)) return;
+      const prev = profilePoints[Math.max(0, i - 1)];
+      const next = profilePoints[Math.min(profilePoints.length - 1, i + 1)];
+      const xa = scaleX((prev.distanceM + pt.distanceM) / 2);
+      const xb = scaleX((pt.distanceM + next.distanceM) / 2);
+      svg.appendChild(createSvgEl('rect', {
+        x: xa.toFixed(1), y: pad.top, width: Math.max(2, xb - xa).toFixed(1), height: 4, fill: '#f59e0b',
+      }));
+    });
+  }
 
   // Grade horizontal e eixo Y (altitude MSL)
   const yTicks = 4;
