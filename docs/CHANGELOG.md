@@ -2,6 +2,22 @@
 
 Todas as mudancas relevantes do projeto Pilot Pro sao registradas neste arquivo.
 
+## [1.3.0] - 2026-12-27
+
+### Corrigido
+* Gimbal nao se movia em voo: o WPML usava `gimbalPitchAngle`, ignorado pelo DJI Fly. Agora usa as acoes `gimbalRotate` e `gimbalEvenlyRotate`, no formato gravado pelo proprio DJI Fly.
+* Removidas as acoes `startTimeIntervalShot` / `stopTimeIntervalShot`, ignoradas pelo DJI Fly em voo.
+* Freadas no meio das linhas: o drone so para nas pontas de linha; amostras de terreno sao pontos de passagem.
+
+### Modificado
+* Fotos pelo temporizador do DJI Fly: sai o seletor "Modo de Disparo" e o app indica o intervalo a configurar. Na Dupla 3D as duas grades usam o mesmo intervalo.
+* KMZ mais leve: sem pontos auxiliares e so com as amostras de terreno necessarias (tolerancia de 2 m na altura).
+* Tempo de voo calculado por trecho entre paradas, na velocidade gravada em cada waypoint.
+* `GIMBAL_YAW_LOGIC_VERSION` = 2: o selo "Validado em campo" volta a "Nao validado" ate novo voo de validacao.
+
+### Adicionado
+* `tests/fixtures/dji-fly-native.wpml` (missao criada no DJI Fly, coordenadas trocadas) como gabarito das acoes e tags exportadas.
+
 ## [1.2.0] - 2026-12-02
 
 ### Adicionado

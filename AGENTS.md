@@ -116,9 +116,10 @@ Para tiles PNG do conjunto AWS Elevation Tiles (`https://s3.amazonaws.com/elevat
   * Disparar alerta `danger` se `clearance_m < 20`.
 
 ### 5.3 Straighten Flight Path e Multi-Bateria (`js/geometry.js`, `js/battery-splitter.js`)
-* Para evitar trajetorias curvas elipticas no DJI Fly, cada linha de mapeamento deve usar transicao controlada (modo `toPointAndStopWithDiscontinuityCurvature` ou waypoints auxiliares de alinhamento posicionados a uma curta distancia das extremidades da linha).
+* Para evitar trajetorias curvas elipticas no DJI Fly, as extremidades de cada linha usam `toPointAndStopWithDiscontinuityCurvature`. Pontos no meio da linha (amostras de terreno) usam `toPointAndPassWithContinuityCurvature` com `useStraightLine = 1`: parar neles causa freadas em voo.
+* `simplifyRouteWaypoints` mantem o minimo de waypoints: pontas de linha e so as amostras de terreno necessarias para a altura nao desviar mais de 2 m. Nunca criar um waypoint por foto: um arquivo com 168 waypoints travou o controle.
 * Tempo total estimado de cada parte de bateria considera: subida ate altitude inicial + deslocamento do ponto de decolagem ate o primeiro waypoint da parte + percurso de todos os segmentos da parte + retorno do ultimo waypoint ao ponto de decolagem + descida.
-* Cada segmento usa perfil trapezoidal de velocidade com `a = 4.0 m/s^2` (`segmentTimeS`): `t = d / v + v / a` quando `d > v^2 / a`, senao `t = 2 * sqrt(d / a)` (perfil triangular). A aceleracao/frenagem nos vertices ja esta no perfil; `turnStopTimeS` (padrao 0) soma apenas pairar extra.
+* Cada trecho entre duas paradas usa perfil trapezoidal de velocidade com `a = 4.0 m/s^2` (`segmentTimeS`): `t = d / v + v / a` quando `d > v^2 / a`, senao `t = 2 * sqrt(d / a)` (perfil triangular). A aceleracao/frenagem nos vertices ja esta no perfil; `turnStopTimeS` (padrao 0) soma apenas pairar extra.
 * Fatiamento automatico respeita simultaneamente:
   * `tempo_parte <= drone.max_flight_time_min * (1 - reserve_ratio)` (reserva padrao de 20%).
   * `waypoints_parte <= max_waypoints_per_kmz` (padrao 99 waypoints por arquivo).
@@ -126,7 +127,12 @@ Para tiles PNG do conjunto AWS Elevation Tiles (`https://s3.amazonaws.com/elevat
 ### 5.4 Estrutura Obrigatoria do Pacote `.kmz` (`js/wpml-exporter.js`)
 Cada `.kmz` gerado deve ser um arquivo ZIP contendo exatamente:
 * `wpmz/template.kml` (metadados da missao, `missionConfig` com `flyToWaylineMode`, `finishAction`, `takeOffSecurityHeight`, `globalTransitionalSpeed`, e `Folder` com configuracoes globais).
-* `wpmz/waylines.wpml` (sequencia ordenada de `Placemark` com `<Point><coordinates>lon,lat</coordinates></Point>`, `<wpml:index>`, `<wpml:executeHeight>` relativa ao ponto de decolagem, `<wpml:waypointSpeed>`, `<wpml:waypointHeadingParam>`, `<wpml:waypointTurnParam>`, `<wpml:gimbalPitchAngle>` e, quando disparo automatico estiver ativo, bloco `<wpml:actionGroup>` com `startTimeIntervalShot` / `stopTimeIntervalShot`).
+* `wpmz/waylines.wpml` (sequencia ordenada de `Placemark` com `<Point><coordinates>lon,lat</coordinates></Point>`, `<wpml:index>`, `<wpml:executeHeight>` relativa ao ponto de decolagem, `<wpml:waypointSpeed>`, `<wpml:waypointHeadingParam>`, `<wpml:waypointTurnParam>` e blocos `<wpml:actionGroup>`).
+* O gimbal e comandado so por acoes, no formato gravado pelo proprio DJI Fly (`tests/fixtures/dji-fly-native.wpml`):
+  * `gimbalRotate` (angulo absoluto) no primeiro ponto, em cada inicio de linha e em cada retomada de bateria.
+  * `gimbalEvenlyRotate` em cada perna, com o angulo do proximo waypoint.
+* O KMZ nao comanda a camera. As fotos usam o temporizador do DJI Fly, com um unico intervalo por missao indicado pelo app (na Dupla 3D, o maior entre as duas grades).
+* Nunca usar `gimbalPitchAngle`, `startTimeIntervalShot` ou `stopTimeIntervalShot`: o DJI Fly os ignorou em voo real.
 
 ---
 

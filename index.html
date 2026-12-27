@@ -737,20 +737,9 @@
               </select>
             </div>
 
-            <div class="field">
-              <span class="field-label">Modo de Disparo</span>
-              <div id="trigger-mode-group" class="segmented-group" role="radiogroup" aria-label="Modo de disparo">
-                <button type="button" id="btn-trigger-wpml" class="segmented-btn is-active" data-trigger-mode="wpml" aria-pressed="true">
-                  Automatico (WPML)
-                </button>
-                <button type="button" id="btn-trigger-manual" class="segmented-btn" data-trigger-mode="manual" aria-pressed="false">
-                  Manual (DJI Fly)
-                </button>
-              </div>
-            </div>
-
-            <div id="manual-trigger-hint" class="alert-card alert-warning" hidden>
-              Ative o temporizador de fotos no DJI Fly para <strong id="manual-trigger-interval-value" class="mono">2s</strong> antes de iniciar o voo.
+            <div class="alert-card alert-warning">
+              Fotos pelo temporizador: no DJI Fly, configure <strong id="timer-interval-value" class="mono">2s</strong> em modo foto e
+              inicie o disparo ao chegar no primeiro waypoint. O KMZ controla rota, velocidade e gimbal, nao a camera.
             </div>
 
             <div class="field-two-col">
@@ -821,9 +810,9 @@
 
         <div id="export-summary-metrics" class="export-summary-grid mono"></div>
 
-        <div id="export-manual-trigger-banner" class="alert-card alert-warning" hidden>
-          Modo Manual selecionado: configure o temporizador do DJI Fly para
-          <strong id="export-manual-interval" class="mono">2s</strong> antes de decolar.
+        <div class="alert-card alert-warning">
+          Configure o temporizador do DJI Fly para <strong id="export-timer-interval" class="mono">2s</strong> e inicie o disparo
+          ao chegar no primeiro waypoint. Pare o disparo ao final.
         </div>
 
         <div id="export-validation-error" class="alert-card alert-danger" hidden role="alert"></div>

@@ -110,16 +110,14 @@ Os valores de autonomia util ja descontam margem conservadora de seguranca para 
 * **Regras**:
   * Angulo do gimbal: padrao `-90` graus (nadir), ajustavel entre `-90` e `-45` graus (util em Grade Dupla 3D).
   * Acao ao finalizar a missao: `Retornar para Casa (RTH)` (padrao), `Pairar (Hover)` ou `Pousar (Land)`.
-  * Modo de disparo no KMZ:
-    * `Automatico via WPML (Time Interval Shot)`: grava acao de inicio de disparo temporizado (`startTimeIntervalShot` com intervalo 2, 3, 4 ou 5s) no inicio das linhas e pausa nas transicoes/fim.
-    * `Manual no DJI Fly`: nao grava acao de disparo no WPML e exibe destaque com o intervalo exato (2, 3, 4 ou 5s) que o piloto deve ativar no temporizador do DJI Fly antes de iniciar a rota.
+  * Disparo pelo temporizador do DJI Fly: o KMZ nao comanda a camera; o app destaca o intervalo unico (2, 3, 4 ou 5s) que o piloto deve configurar.
 
 ### RF09: Telemetria Estimada e Divisao Automatica Multi-Bateria
 * **Descricao**: estimar consumo operacional e fatiar automaticamente missoes extensas em partes voaveis por bateria.
 * **Regras**:
   * Calcular e exibir: area total (ha e m2), distancia total de voo (m ou km), duracao estimada (min), total estimado de fotos, total de waypoints e numero de baterias necessarias.
   * O calculo de autonomia considera tempo de subida/transito do ponto de decolagem ate o inicio da parte, execucao da rota e retorno ao ponto de decolagem, descontando margem configuravel (padrao 20% de reserva).
-  * **Divisao automatica**: quando a missao exceder a autonomia util de 1 bateria ou o limite seguro de waypoints por arquivo (padrao configuravel de 99 waypoints por parte para maxima compatibilidade com modelos DJI Fly), o app divide a rota automaticamente em `Parte 1`, `Parte 2`, ..., `Parte N`.
+  * **Divisao automatica**: quando a missao exceder a autonomia util de 1 bateria ou o limite seguro de waypoints por arquivo (padrao configuravel de 99 waypoints por parte), o app divide a rota automaticamente em `Parte 1`, `Parte 2`, ..., `Parte N`.
   * Cada parte e diferenciada visualmente por cor no mapa e exibe seu proprio resumo de tempo, distancia e waypoints.
   * O usuario pode exportar todas as partes em um unico `.zip` contendo arquivos `.kmz` numerados ou baixar partes individuais.
 

@@ -1,5 +1,6 @@
 // Testes do exportador WPML e do planejador de baterias (Dupla 3D Hibrida). Rodar: node tests/export.test.mjs
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
   GIMBAL_YAW_LOGIC_VERSION,
@@ -17,6 +18,7 @@ import {
   buildValidationMission,
   estimatePhotosByPass
 } from '../js/battery-splitter.js';
+import { simplifyRouteWaypoints, TERRAIN_KEEP_DEVIATION_M } from '../js/geometry.js';
 
 let passed = 0;
 let failed = 0;
@@ -85,11 +87,17 @@ function makeHybridRoute({ lines1 = 4, lines2 = 4, lengthM = 300, spacingM = 50,
 
 const placemarks = (xml) => xml.split('<Placemark>').slice(1);
 const tag = (pm, name) => (pm.match(new RegExp(`<wpml:${name}>([^<]*)</wpml:${name}>`)) || [])[1];
+/** Pitch comandado em cada WP: gimbalRotate no proprio ponto ou gimbalEvenlyRotate da perna anterior. */
+const rotateAngle = (pm, func) => {
+  const m = pm.match(new RegExp(`>${func}<[\\s\\S]*?gimbalPitchRotateAngle>([^<]*)<`));
+  return m ? Number(m[1]) : null;
+};
+const pitchAt = (pms, i) => (i === 0 ? rotateAngle(pms[0], 'gimbalRotate') : rotateAngle(pms[i - 1], 'gimbalEvenlyRotate'));
 const TAKEOFF = { lat: LAT0 - 30 / M_LAT, lon: LON0 - 30 / M_LON };
-const CFG = { missionName: 'Teste', timestampMs: 1, intervalS: 3, flightSpeedMs: 8, triggerMode: 'wpml', gimbalPitchDeg: -90 };
+const CFG = { missionName: 'Teste', timestampMs: 1, intervalS: 3, flightSpeedMs: 8, gimbalPitchDeg: -90 };
 
-await test('constantes: GIMBAL_YAW_LOGIC_VERSION = 1, YAW_RATE_DEG_S = 45, toRcNumber 1-based', () => {
-  assert.equal(GIMBAL_YAW_LOGIC_VERSION, 1);
+await test('constantes: GIMBAL_YAW_LOGIC_VERSION = 2, YAW_RATE_DEG_S = 45, toRcNumber 1-based', () => {
+  assert.equal(GIMBAL_YAW_LOGIC_VERSION, 2);
   assert.equal(YAW_RATE_DEG_S, 45);
   assert.equal(toRcNumber(0), 1);
   assert.equal(toRcNumber(84), 85);
@@ -103,7 +111,12 @@ await test('WPML: pitch por waypoint (-90 na G1, -60 na G2)', () => {
   const route = makeHybridRoute();
   const pms = placemarks(buildWaylinesWpml({ waypoints: route }, CFG));
   assert.equal(pms.length, route.length);
-  route.forEach((wp, i) => assert.equal(Number(tag(pms[i], 'gimbalPitchAngle')), wp.passIndex === 1 ? -90 : -60));
+  route.forEach((wp, i) => {
+    const expected = wp.passIndex === 1 ? -90 : -60;
+    assert.equal(pitchAt(pms, i), expected);
+    // Retomada pelo RC num inicio de linha: angulo absoluto no proprio ponto.
+    if (wp.role === 'line_start') assert.equal(rotateAngle(pms[i], 'gimbalRotate'), expected);
+  });
 });
 
 await test('WPML: heading exportado == wp.headingDeg normalizado (paridade seta == export)', () => {
@@ -133,20 +146,56 @@ await test('WPML: grade nadir com campos novos e identica a saida antiga (follow
   assert.equal(buildTemplateKml({ waypoints: nadir }, CFG).includes('globalWaypointHeadingParam'), false);
 });
 
-await test('WPML: intervalo por grade e disparo reiniciado na primeira linha da G2', () => {
-  const route = makeHybridRoute({ int1: 2, int2: 4 });
-  const boundary = route.findIndex((wp) => wp.passIndex === 2);
-  const check = (wps) => {
-    const pms = placemarks(buildWaylinesWpml({ waypoints: wps }, CFG));
-    const starts = pms.map((pm, i) => [i, pm]).filter(([, pm]) => pm.includes('startTimeIntervalShot'));
-    assert.deepEqual(starts.map(([i]) => i), [0, boundary]);
-    assert.equal(Number(tag(starts[0][1], 'timeInterval')), 2);
-    assert.equal(Number(tag(starts[1][1], 'timeInterval')), 4);
-    assert.ok(pms[boundary].includes('stopTimeIntervalShot') || pms[boundary - 1].includes('stopTimeIntervalShot'));
-  };
-  check(route);
-  // Sem flags de fim/inicio de grade: a troca de intervalo no line_start sozinha reinicia o disparo.
-  check(route.map((wp, i) => ({ ...wp, isMappingStart: i === 0, isMappingEnd: false })));
+await test('WPML: acoes e tags do Placemark identicas ao arquivo gravado pelo DJI Fly', () => {
+  const native = readFileSync(new URL('./fixtures/dji-fly-native.wpml', import.meta.url), 'utf8');
+  const ours = buildWaylinesWpml({ waypoints: simplifyRouteWaypoints(makeHybridRoute()) }, CFG);
+  const tagsOf = (xml) => new Set(placemarks(xml).flatMap((pm) => [...pm.matchAll(/<wpml:(\w+)/g)].map((m) => m[1])));
+  const nativeTags = tagsOf(native);
+  tagsOf(ours).forEach((name) => assert.ok(nativeTags.has(name), `tag desconhecida do DJI Fly: ${name}`));
+
+  const paramsOf = (xml) => Object.fromEntries([...xml.matchAll(/<wpml:actionActuatorFunc>(\w+)<[\s\S]*?<wpml:actionActuatorFuncParam>([\s\S]*?)<\/wpml:actionActuatorFuncParam>/g)]
+    .map(([, func, body]) => [func, [...body.matchAll(/<wpml:(\w+)>/g)].map((m) => m[1])]));
+  const nativeParams = paramsOf(native);
+  const oursParams = paramsOf(ours);
+  assert.deepEqual(Object.keys(oursParams).sort(), ['gimbalEvenlyRotate', 'gimbalRotate']);
+  Object.entries(oursParams).forEach(([func, params]) => assert.deepEqual(params, nativeParams[func], func));
+
+  const ns = (xml) => xml.match(/xmlns:wpml="([^"]+)"/)[1];
+  assert.equal(ns(ours), ns(native));
+  const ids = [...ours.matchAll(/<wpml:actionId>(\d+)</g)].map((m) => m[1]);
+  assert.equal(new Set(ids).size, ids.length);
+});
+
+await test('rota enxuta: sem auxiliares, relevo so quando necessario, sem camera, parada so nas pontas', () => {
+  const [start, , , end, nextStart, , , nextEnd] = makeHybridRoute({ lines1: 2, lines2: 0 });
+  const mid = (a, b, t, h) => ({ ...a, lat: a.lat + (b.lat - a.lat) * t, lon: a.lon + (b.lon - a.lon) * t, role: 'terrain_sample', isTerrainSample: true, executeHeightM: h });
+  const heights = [101, 101.5, 130, 101, 100.5];
+  const samples = heights.map((h, i) => mid(start, end, (i + 1) / 6, h));
+  const route = [start, ...samples, end, mid(end, nextStart, 0.5, 101), nextStart, nextEnd];
+  const slim = simplifyRouteWaypoints(route);
+  assert.ok(slim.length < route.length);
+  assert.ok(slim.some((wp) => wp.executeHeightM === 130));
+  assert.equal(slim.filter((wp) => wp.lineIndex === 0 && wp.executeHeightM === 101 && wp.lon !== start.lon).length, 0); // transito plano
+  // Nenhuma amostra descartada desvia mais que a tolerancia do perfil final.
+  const line = slim.slice(0, slim.findIndex((wp) => wp.role === 'line_end') + 1);
+  samples.forEach((s) => {
+    const k = line.findIndex((wp) => wp.lat >= s.lat - 1e-12);
+    const [a, b] = [line[k - 1], line[k]];
+    const h = a.executeHeightM + ((b.executeHeightM - a.executeHeightM) * (s.lat - a.lat)) / (b.lat - a.lat);
+    assert.ok(Math.abs(h - s.executeHeightM) <= TERRAIN_KEEP_DEVIATION_M + 0.01, `${h} vs ${s.executeHeightM}`);
+  });
+
+  const xml = buildWaylinesWpml({ waypoints: slim }, CFG);
+  assert.equal(/takePhoto|startRecord|TimeIntervalShot/.test(xml), false);
+  placemarks(xml).forEach((pm, i) => assert.equal(tag(pm, 'waypointTurnMode'), slim[i].role === 'terrain_sample'
+    ? 'toPointAndPassWithContinuityCurvature'
+    : 'toPointAndStopWithDiscontinuityCurvature'));
+
+  // Terreno plano: 2 waypoints por linha. Pontos de passagem nao somam frenagem.
+  const flat = makeHybridRoute();
+  assert.equal(simplifyRouteWaypoints(flat).length, 16);
+  const time = (wps) => splitMissionByBattery(wps, TAKEOFF, { max_flight_time_min: 200 }).totals.durationS;
+  assert.ok(Math.abs(time(flat) - time(simplifyRouteWaypoints(flat))) < 0.5);
 });
 
 await test('bateria: tempo de giro de yaw |delta| / YAW_RATE_DEG_S somado', () => {
@@ -193,7 +242,7 @@ await test('D8: corte livre + BATTERY_PASS_BOUNDARY_NOT_RESPECTED quando a front
 
 await test('missao unica: arquivos so por limite de WP, baterias sempre retomam em line_start', () => {
   const route = makeHybridRoute({ lines1: 10, lines2: 10 });
-  const drone = usableFor(route, 0.3);
+  const drone = usableFor(route, 0.35);
   const plan = planSingleMission(route, TAKEOFF, drone, { reserveRatio: 0, maxWaypointsPerPart: 30 });
   assert.ok(plan.files.length >= 3);
   plan.files.forEach((f) => {
@@ -212,11 +261,6 @@ await test('missao unica: arquivos so por limite de WP, baterias sempre retomam 
   });
   assert.equal(plan.totals.batteryCount, plan.batteryMarks.length);
   assert.equal(plan.totals.fileCount, plan.files.length);
-  // Disparo por linha: cada line_start inicia o disparo no WPML (retomada volta a fotografar).
-  const pms = placemarks(buildWaylinesWpml(plan.files[1], CFG));
-  plan.files[1].waypoints.forEach((wp, i) => {
-    if (wp.role === 'line_start') assert.ok(pms[i].includes('startTimeIntervalShot'), `WP ${i}`);
-  });
 });
 
 await test('resumeFromWaypoint: meio da linha, line_end, fim do arquivo, fim da missao', () => {
@@ -258,7 +302,7 @@ await test('missao de validacao: <= 180 s, 2 linhas G1 + 2 linhas G2, -90 e -60,
   assert.deepEqual([...new Set(v.waypoints.map((wp) => wp.gimbalPitchDeg))], [-90, -60]);
   const pms = placemarks(buildWaylinesWpml(v, CFG));
   v.waypoints.forEach((wp, i) => {
-    assert.equal(Number(tag(pms[i], 'gimbalPitchAngle')), wp.gimbalPitchDeg);
+    assert.equal(pitchAt(pms, i), wp.gimbalPitchDeg);
     if (wp.headingMode === 'fixedPerPoint') {
       assert.equal(Number(tag(pms[i], 'waypointHeadingAngle')), toWpmlHeadingAngle(wp.headingDeg));
     }
@@ -283,7 +327,7 @@ await test('regressao: missao 2 grades em 1 bateria nao gera aviso D8', () => {
   assert.deepEqual(planSingleMission(route, TAKEOFF, { max_flight_time_min: 60 }).warnings, []);
 });
 
-await test('regressao: retomada no meio de linha longa reinicia o disparo + RESUME_MID_LINE', () => {
+await test('regressao: retomada no meio de linha longa reposiciona o gimbal + RESUME_MID_LINE', () => {
   const route = makeHybridRoute({ lines1: 2, lines2: 0, lengthM: 2500 });
   const plan = planSingleMission(route, TAKEOFF, { max_flight_time_min: 3 }, { reserveRatio: 0 });
   const mid = plan.batteryMarks.filter((m) => m.warnings.includes('RESUME_MID_LINE'));
@@ -293,13 +337,7 @@ await test('regressao: retomada no meio de linha longa reinicia o disparo + RESU
     const i = m.resumeRcNumber - 1;
     assert.notEqual(file.waypoints[i].role, 'line_start');
     const pms = placemarks(buildWaylinesWpml(file, CFG));
-    assert.ok(pms[i].includes('startTimeIntervalShot'), `RC ${m.resumeRcNumber}`);
-    assert.ok(pms[i].includes('stopTimeIntervalShot')); // para+reinicia em voo continuo
-  });
-  // Nunca dois start seguidos sem stop.
-  plan.files.forEach((f) => {
-    const seq = buildWaylinesWpml(f, CFG).match(/(start|stop)TimeIntervalShot/g);
-    seq.forEach((x, k) => { if (k > 0) assert.ok(!(x === seq[k - 1] && x.startsWith('start'))); });
+    assert.equal(rotateAngle(pms[i], 'gimbalRotate'), -90, `RC ${m.resumeRcNumber}`);
   });
 });
 
@@ -325,10 +363,10 @@ await test('regressao: missao unica nunca passa da autonomia (linha maior que a 
   const usable = plan.context.usableTimeS;
   assert.ok(plan.batteryMarks.some((m) => m.warnings.includes('RESUME_MID_LINE')));
   plan.batteryMarks.forEach((m) => assert.ok(m.estDurationS <= usable, `bateria ${m.batteryIndex}: ${m.estDurationS} > ${usable}`));
-  // Cada retomada inicia o disparo no WPML.
+  // Cada retomada reposiciona o gimbal no WPML.
   plan.batteryMarks.forEach((m) => {
     const pms = placemarks(buildWaylinesWpml(plan.files[m.fileIndex], CFG));
-    assert.ok(pms[m.resumeRcNumber - 1].includes('startTimeIntervalShot'), `bateria ${m.batteryIndex}`);
+    assert.equal(rotateAngle(pms[m.resumeRcNumber - 1], 'gimbalRotate'), -90, `bateria ${m.batteryIndex}`);
   });
   // Excecao: segmento minimo ja excede (decolagem distante) => aviso mantido.
   const far = planSingleMission(route, { lat: LAT0 - 0.05, lon: LON0 }, { max_flight_time_min: 3 }, { reserveRatio: 0 });
@@ -357,12 +395,15 @@ await test('regressao: missao unica (rota densificada) mantem fotos e baterias d
       pass1: { lineSpacingM: p1.lineSpacingM, speedMs: p1.flightSpeedMs, intervalS: p1.intervalS },
       pass2: { lineSpacingM: p2.lineSpacingM, speedMs: p2.flightSpeedMs, intervalS: p2.intervalS }
     });
-    const wps = densifyWaypointsForTerrain(route.waypoints, 50).map((wp) => ({ ...wp, executeHeightM: 80 }));
+    const wps = simplifyRouteWaypoints(
+      densifyWaypointsForTerrain(route.waypoints, 50).map((wp) => ({ ...wp, executeHeightM: 80 }))
+    );
     const takeoff = { lat: -3.96, lon: -38.38 };
     const opts = { flightSpeedMs: p1.flightSpeedMs, intervalS: p1.intervalS, altitudeAglM: 80 };
     const est = estimatePhotosByPass(wps, { ...opts, drone }).total;
     const plan = planSingleMission(wps, takeoff, drone, opts);
-    const split = splitMissionByBattery(wps, takeoff, drone, opts);
+    // Sem o limite de WP por arquivo: compara so a autonomia.
+    const split = splitMissionByBattery(wps, takeoff, drone, { ...opts, maxWaypointsPerPart: 100000 });
     assert.ok(Math.abs(plan.totals.estimatedPhotos - est) <= est * 0.01, `${w}x${h} fotos ${plan.totals.estimatedPhotos} vs ${est}`);
     assert.ok(Math.abs(plan.batteryMarks.length - split.parts.length) <= 1, `${w}x${h} baterias ${plan.batteryMarks.length} vs ${split.parts.length}`);
     plan.batteryMarks.forEach((m) => assert.ok(m.estDurationS <= plan.context.usableTimeS));

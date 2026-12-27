@@ -1,6 +1,6 @@
 // Estimador de telemetria operacional e divisor automatico de missoes multi-bateria.
 
-import { haversineDistanceM } from './geometry.js';
+import { haversineDistanceM, isPassThroughWaypoint } from './geometry.js';
 import { toRcNumber } from './wpml-exporter.js';
 
 export const BATTERY_PALETTE = Object.freeze([
@@ -92,7 +92,6 @@ function evaluatePartMetrics(partWaypoints, takeoffPoint, config, photoGroups = 
   let routeDistanceM = 0;
   let mappingDistanceM = 0;
   let routeTimeS = 0;
-  let mappingTimeS = 0;
   let turnStopCount = 0;
   let yawTimeS = 0;
   const groupOf = (wp) => {
@@ -101,9 +100,13 @@ function evaluatePartMetrics(partWaypoints, takeoffPoint, config, photoGroups = 
     return photoGroups.get(key);
   };
 
+  // Trecho = tudo entre duas paradas: pontos de passagem (relevo, retomada) nao freiam o drone.
+  let legStart = null;
+  let legDistM = 0;
+
   for (let i = 0; i < partWaypoints.length; i += 1) {
     const wp = partWaypoints[i];
-    if (!wp.isAuxiliary && !wp.isTerrainSample) {
+    if (!isPassThroughWaypoint(wp)) {
       turnStopCount += 1;
     }
     if (wp.isMappingStart) {
@@ -114,19 +117,25 @@ function evaluatePartMetrics(partWaypoints, takeoffPoint, config, photoGroups = 
       const nextWp = partWaypoints[i + 1];
       const segDist = haversineDistanceM(wp, nextWp);
       routeDistanceM += segDist;
+      if (!legStart) legStart = wp;
+      legDistM += segDist;
 
-      const isMapping = wp.isMappingSegment !== false;
-      const segSpeed = isMapping ? (Number.isFinite(wp.speedMs) ? wp.speedMs : flightSpeedMs) : transitionSpeedMs;
-      const segTime = segmentTimeS(segDist, Math.max(0.5, segSpeed));
-      routeTimeS += segTime;
+      if (i + 1 === partWaypoints.length - 1 || !isPassThroughWaypoint(nextWp)) {
+        const isMapping = legStart.isMappingSegment !== false;
+        // Mesma velocidade gravada em waypointSpeed, inclusive nas pernas entre linhas.
+        const legSpeed = Number.isFinite(legStart.speedMs) ? legStart.speedMs : flightSpeedMs;
+        const legTime = segmentTimeS(legDistM, Math.max(0.5, legSpeed));
+        routeTimeS += legTime;
 
-      if (isMapping) {
-        mappingDistanceM += segDist;
-        mappingTimeS += segTime;
-        const segInterval = Number.isFinite(wp.intervalS) ? wp.intervalS : intervalS;
-        const group = groupOf(wp);
-        group.mappingTimeS += segTime;
-        group.timeByInterval.set(segInterval, (group.timeByInterval.get(segInterval) ?? 0) + segTime);
+        if (isMapping) {
+          mappingDistanceM += legDistM;
+          const legInterval = Number.isFinite(legStart.intervalS) ? legStart.intervalS : intervalS;
+          const group = groupOf(legStart);
+          group.mappingTimeS += legTime;
+          group.timeByInterval.set(legInterval, (group.timeByInterval.get(legInterval) ?? 0) + legTime);
+        }
+        legStart = null;
+        legDistM = 0;
       }
 
       // Giro de yaw so entre pontos com heading definido (grades obliquas). Pernas followWayline
