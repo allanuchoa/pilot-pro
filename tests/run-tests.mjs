@@ -443,7 +443,7 @@ await test('battery-splitter.js: split multi-bateria respeita reserva 20% e limi
 // 6. wpml-exporter.js
 // ============================================================================
 
-await test('wpml-exporter.js: XML valido template.kml e waylines.wpml (WPML vs Manual) e empacotamento', async () => {
+await test('wpml-exporter.js: XML valido template.kml e waylines.wpml e empacotamento', async () => {
   assert.equal(slugifyMissionName('Fazenda Sao Joao #01'), 'fazenda-sao-joao-01');
 
   const part1 = {
@@ -474,7 +474,7 @@ await test('wpml-exporter.js: XML valido template.kml e waylines.wpml (WPML vs M
     straightenFlightPath: true
   });
   assert.ok(kml.includes('xmlns="http://www.opengis.net/kml/2.2"'));
-  assert.ok(kml.includes('xmlns:wpml="http://www.dji.com/wpmz/1.0.2"'));
+  assert.ok(kml.includes('xmlns:wpml="http://www.uav.com/wpmz/1.0.2"'));
   assert.ok(kml.includes('<wpml:finishAction>goHome</wpml:finishAction>'));
   assert.ok(kml.includes('<wpml:heightMode>relativeToStartPoint</wpml:heightMode>'));
 
@@ -484,23 +484,14 @@ await test('wpml-exporter.js: XML valido template.kml e waylines.wpml (WPML vs M
     flightSpeedMs: 8.5,
     gimbalPitchDeg: -90,
     intervalS: 3,
-    triggerMode: 'wpml',
     straightenFlightPath: true
   });
   assert.ok(wpmlAuto.includes('<coordinates>-47.88,-15.79</coordinates>'));
   assert.ok(wpmlAuto.includes('<wpml:executeHeightMode>relativeToStartPoint</wpml:executeHeightMode>'));
   assert.ok(wpmlAuto.includes('<wpml:executeHeight>105</wpml:executeHeight>'));
   assert.ok(wpmlAuto.includes('<wpml:waypointTurnMode>toPointAndStopWithDiscontinuityCurvature</wpml:waypointTurnMode>'));
-  assert.ok(wpmlAuto.includes('<wpml:gimbalPitchAngle>-90</wpml:gimbalPitchAngle>'));
-  assert.ok(wpmlAuto.includes('startTimeIntervalShot'));
-  assert.ok(wpmlAuto.includes('stopTimeIntervalShot'));
-
-  const wpmlManual = buildWaylinesWpml(part1, {
-    missionName: 'Teste Campo',
-    triggerMode: 'manual'
-  });
-  assert.equal(wpmlManual.includes('startTimeIntervalShot'), false);
-  assert.equal(wpmlManual.includes('<wpml:actionGroup>'), false);
+  assert.ok(wpmlAuto.includes('<wpml:gimbalPitchRotateAngle>-90</wpml:gimbalPitchRotateAngle>'));
+  assert.equal(/takePhoto|TimeIntervalShot|wpml:gimbalPitchAngle/.test(wpmlAuto), false);
 
   const singleKmz = await exportSinglePartKmz(part1, { missionName: 'Teste Campo' }, MockJSZip);
   assert.equal(singleKmz.filename, 'teste-campo.kmz');

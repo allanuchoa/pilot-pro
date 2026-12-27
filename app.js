@@ -15,6 +15,7 @@ import {
   generateCorridor,
   parseAreaFile,
   haversineDistanceM,
+  simplifyRouteWaypoints,
   OBLIQUE_EDGE_FACTOR
 } from './js/geometry.js';
 import {
@@ -74,7 +75,6 @@ const DEFAULT_PARAMS = {
   altitudeMode: 'terrain_follow',
   gimbalPitchDeg: -90,
   finishAction: 'goHome',
-  triggerMode: 'wpml',
   maxWaypointsPerPart: 99,
   batteryReservePct: 20,
   // Dupla 3D (docs/specs/dupla-3d-hibrida.md). Missao salva sem doubleGridProfile abre como 'cross_nadir'.
@@ -468,19 +468,9 @@ function syncAltitudeModeUI() {
   });
 }
 
-function syncTriggerModeUI() {
-  const buttons = document.querySelectorAll('#trigger-mode-group [data-trigger-mode]');
-  buttons.forEach((btn) => {
-    const active = btn.dataset.triggerMode === state.params.triggerMode;
-    btn.classList.toggle('is-active', active);
-    btn.setAttribute('aria-pressed', String(active));
-  });
-
-  const hint = $('manual-trigger-hint');
-  const intervalVal = $('manual-trigger-interval-value');
-  if (hint) {
-    hint.hidden = state.params.triggerMode !== 'manual';
-  }
+/** Intervalo unico que o piloto configura no temporizador do DJI Fly. */
+function syncTimerHintUI() {
+  const intervalVal = $('timer-interval-value');
   if (intervalVal && state.photogrammetry) {
     intervalVal.textContent = `${state.photogrammetry.intervalS}s`;
   }
@@ -565,7 +555,7 @@ function syncAllInputsFromState() {
 
   syncMissionTypeUI();
   syncAltitudeModeUI();
-  syncTriggerModeUI();
+  syncTimerHintUI();
   syncIntervalModeUI();
   syncTakeoffInfoUI();
 }
@@ -596,7 +586,7 @@ function renderPhotogrammetryReadout() {
   if (metricIntSpd) metricIntSpd.textContent = `${p.intervalS}s @ ${p.flightSpeedMs.toFixed(1)} m/s`;
 
   syncIntervalModeUI();
-  syncTriggerModeUI();
+  syncTimerHintUI();
 }
 
 function formatMb(mb) {
@@ -885,6 +875,10 @@ function renderProfileChartUI() {
 }
 
 function getActiveWaypoints() {
+  return simplifyRouteWaypoints(getRouteWaypoints());
+}
+
+function getRouteWaypoints() {
   if (!(state.elevationResult && state.elevationResult.waypoints.length >= 2)) {
     return state.rawRoute ? state.rawRoute.waypoints : [];
   }
@@ -1186,9 +1180,16 @@ function computePassPhotogrammetry(missionType, profile) {
     return { p1: calculatePhotogrammetry(drone, photogrammetryParams()), p2: null };
   }
   const pitch = clampObliquePitch(state.params.obliquePitchDeg);
+  const pitch1 = profile === 'full_oblique' ? pitch : -90;
+  const pitch2 = profile === 'cross_nadir' ? -90 : pitch;
+  const p1 = calculatePhotogrammetry(drone, photogrammetryParams(pitch1));
+  const p2 = calculatePhotogrammetry(drone, photogrammetryParams(pitch2));
+  if (p1.intervalS === p2.intervalS) return { p1, p2 };
+  // O temporizador do DJI Fly e um so para o voo inteiro: a grade mais rapida desacelera ate o maior intervalo.
+  const intervalMode = Math.max(p1.intervalS, p2.intervalS);
   return {
-    p1: calculatePhotogrammetry(drone, photogrammetryParams(profile === 'full_oblique' ? pitch : -90)),
-    p2: calculatePhotogrammetry(drone, photogrammetryParams(profile === 'cross_nadir' ? -90 : pitch))
+    p1: calculatePhotogrammetry(drone, { ...photogrammetryParams(pitch1), intervalMode }),
+    p2: calculatePhotogrammetry(drone, { ...photogrammetryParams(pitch2), intervalMode })
   };
 }
 
@@ -1343,7 +1344,7 @@ function renderProfileCompare() {
       const route = generateRoute(type, key, p1, p2);
       if (route.waypoints.length < 2) throw new Error('rota vazia');
       const takeoff = state.takeoffPoint || suggestTakeoffPoint(route.waypoints);
-      const { split } = computeSplit(route.waypoints, takeoff, drone, splitOptions(p1, p2));
+      const { split } = computeSplit(simplifyRouteWaypoints(route.waypoints), takeoff, drone, splitOptions(p1, p2));
       const t = split.totals;
       return { key, photos: t.estimatedPhotos, mb: t.estimatedPhotos * mbPerPhoto, durationMin: t.durationMin, batteries: t.batteryCount };
     } catch (_err) {
@@ -1390,7 +1391,6 @@ function buildExportConfig(fileSlug) {
     ),
     gimbalPitchDeg: state.params.gimbalPitchDeg,
     intervalS: state.photogrammetry ? state.photogrammetry.intervalS : 3,
-    triggerMode: state.params.triggerMode,
     straightenFlightPath: state.params.straightenFlightPath,
     exportFormat: state.params.exportFormat === 'per_battery' ? 'per_battery' : 'single'
   };
@@ -1439,8 +1439,7 @@ function renderExportSealWarning() {
 function populateExportModal({ keepFilename = false } = {}) {
   const filenameInput = $('export-filename-input');
   const summaryGrid = $('export-summary-metrics');
-  const manualBanner = $('export-manual-trigger-banner');
-  const manualInterval = $('export-manual-interval');
+  const manualInterval = $('export-timer-interval');
   const validationBox = $('export-validation-error');
   const partsContainer = $('export-parts-list');
   const downloadAllBtn = $('btn-export-download-all');
@@ -1469,9 +1468,6 @@ function populateExportModal({ keepFilename = false } = {}) {
     validationBox.textContent = validationError || '';
   }
 
-  if (manualBanner) {
-    manualBanner.hidden = state.params.triggerMode !== 'manual';
-  }
   if (manualInterval && state.photogrammetry) {
     manualInterval.textContent = `${state.photogrammetry.intervalS}s`;
   }
@@ -2912,17 +2908,6 @@ function bindStaticListenersOnce() {
   if (finishSelect) {
     finishSelect.addEventListener('change', () => {
       state.params.finishAction = finishSelect.value;
-      markMissionDirty();
-    });
-  }
-
-  const triggerGroup = $('trigger-mode-group');
-  if (triggerGroup) {
-    triggerGroup.addEventListener('click', (ev) => {
-      const btn = ev.target.closest('[data-trigger-mode]');
-      if (!btn) return;
-      state.params.triggerMode = btn.dataset.triggerMode;
-      syncTriggerModeUI();
       markMissionDirty();
     });
   }

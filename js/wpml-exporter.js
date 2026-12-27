@@ -1,4 +1,10 @@
 // Serializador WPML (DJI Fly) e empacotador .kmz / .zip multi-bateria.
+// Gimbal e paradas seguem o arquivo gravado pelo proprio DJI Fly (tests/fixtures/dji-fly-native.wpml).
+// As fotos ficam por conta do temporizador do DJI Fly: o KMZ nao comanda a camera.
+
+import { isPassThroughWaypoint } from './geometry.js';
+
+const WPML_NAMESPACE = 'http://www.uav.com/wpmz/1.0.2';
 
 const VALID_FINISH_ACTIONS = new Set(['goHome', 'noAction', 'autoLand']);
 
@@ -6,7 +12,7 @@ const VALID_FINISH_ACTIONS = new Set(['goHome', 'noAction', 'autoLand']);
  * Versao da logica de gimbal/yaw por waypoint. Suba quando a serializacao de pitch/heading mudar:
  * o selo "validado em campo" (D7c) vale so para a versao atual.
  */
-export const GIMBAL_YAW_LOGIC_VERSION = 1;
+export const GIMBAL_YAW_LOGIC_VERSION = 2;
 
 /** Numeracao exibida no RC 2 (1-based, por arquivo KMZ). Use em TODA exibicao de numero de WP. */
 export function toRcNumber(fileWaypointIndex) {
@@ -15,10 +21,6 @@ export function toRcNumber(fileWaypointIndex) {
 
 function clampPitch(value) {
   return Math.max(-90, Math.min(0, Number(value)));
-}
-
-function clampInterval(value) {
-  return Math.max(2, Math.min(5, Math.round(Number(value))));
 }
 
 /** Azimute 0..360 (norte=0, horario) => faixa WPML [-180, 180). */
@@ -72,8 +74,6 @@ function normalizeConfig(config = {}) {
     Number(config.takeOffSecurityHeight ?? Math.min(Math.max(20, altitudeAglM * 0.5), 50))
   );
   const gimbalPitchDeg = clampPitch(config.gimbalPitchDeg ?? -90);
-  const intervalS = clampInterval(config.intervalS ?? 3);
-  const triggerMode = config.triggerMode === 'manual' ? 'manual' : 'wpml';
   const straightenFlightPath = config.straightenFlightPath !== false;
   const missionName = String(config.missionName || 'Missao Pilot Pro').trim() || 'Missao Pilot Pro';
   const timestampMs = Number.isFinite(config.timestampMs) ? Math.floor(config.timestampMs) : Date.now();
@@ -86,8 +86,6 @@ function normalizeConfig(config = {}) {
     transitionSpeedMs,
     takeOffSecurityHeight,
     gimbalPitchDeg,
-    intervalS,
-    triggerMode,
     straightenFlightPath,
     timestampMs
   };
@@ -125,11 +123,11 @@ export function buildTemplateKml(part, config = {}) {
   const partSuffix = part.partIndex ? ` (Parte ${part.partIndex})` : '';
   const globalTurnMode = cfg.straightenFlightPath
     ? 'toPointAndStopWithDiscontinuityCurvature'
-    : 'coordinateTurn';
+    : 'toPointAndPassWithContinuityCurvature';
 
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
-    '<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:wpml="http://www.dji.com/wpmz/1.0.2">',
+    `<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:wpml="${WPML_NAMESPACE}">`,
     '  <Document>',
     `    <name>${escapeXml(cfg.missionName + partSuffix)}</name>`,
     '    <wpml:author>Pilot Pro</wpml:author>',
@@ -164,34 +162,48 @@ export function buildTemplateKml(part, config = {}) {
   ].join('\n');
 }
 
-function buildActionGroupXml(actionGroupId, wpIndex, actionType, intervalS) {
-  const paramLines = actionType === 'startTimeIntervalShot'
-    ? [
-        '          <wpml:actionActuatorFuncParam>',
-        `            <wpml:timeInterval>${intervalS}</wpml:timeInterval>`,
-        '          </wpml:actionActuatorFuncParam>'
-      ]
-    : [
-        '          <wpml:actionActuatorFuncParam/>'
-      ];
-
+function buildActionGroupXml(groupId, startIndex, endIndex, actions) {
   return [
     '        <wpml:actionGroup>',
-    `          <wpml:actionGroupId>${actionGroupId}</wpml:actionGroupId>`,
-    `          <wpml:actionGroupStartIndex>${wpIndex}</wpml:actionGroupStartIndex>`,
-    `          <wpml:actionGroupEndIndex>${wpIndex}</wpml:actionGroupEndIndex>`,
-    '          <wpml:actionGroupMode>sequence</wpml:actionGroupMode>',
+    `          <wpml:actionGroupId>${groupId}</wpml:actionGroupId>`,
+    `          <wpml:actionGroupStartIndex>${startIndex}</wpml:actionGroupStartIndex>`,
+    `          <wpml:actionGroupEndIndex>${endIndex}</wpml:actionGroupEndIndex>`,
+    '          <wpml:actionGroupMode>parallel</wpml:actionGroupMode>',
     '          <wpml:actionTrigger>',
     '            <wpml:actionTriggerType>reachPoint</wpml:actionTriggerType>',
     '          </wpml:actionTrigger>',
-    '          <wpml:action>',
-    '            <wpml:actionId>0</wpml:actionId>',
-    `            <wpml:actionActuatorFunc>${actionType}</wpml:actionActuatorFunc>`,
-    ...paramLines,
-    '          </wpml:action>',
+    ...actions.flatMap(({ id, func, params }) => [
+      '          <wpml:action>',
+      `            <wpml:actionId>${id}</wpml:actionId>`,
+      `            <wpml:actionActuatorFunc>${func}</wpml:actionActuatorFunc>`,
+      '            <wpml:actionActuatorFuncParam>',
+      ...Object.entries(params).map(([key, value]) => `              <wpml:${key}>${value}</wpml:${key}>`),
+      '            </wpml:actionActuatorFuncParam>',
+      '          </wpml:action>'
+    ]),
     '        </wpml:actionGroup>'
   ].join('\n');
 }
+
+const gimbalRotateParams = (pitchDeg) => ({
+  gimbalHeadingYawBase: 'aircraft',
+  gimbalRotateMode: 'absoluteAngle',
+  gimbalPitchRotateEnable: 1,
+  gimbalPitchRotateAngle: fmtNum(pitchDeg, 1),
+  gimbalRollRotateEnable: 0,
+  gimbalRollRotateAngle: 0,
+  gimbalYawRotateEnable: 0,
+  gimbalYawRotateAngle: 0,
+  gimbalRotateTimeEnable: 0,
+  gimbalRotateTime: 0,
+  payloadPositionIndex: 0
+});
+
+const gimbalEvenlyRotateParams = (pitchDeg) => ({
+  gimbalPitchRotateAngle: fmtNum(pitchDeg, 1),
+  gimbalRollRotateAngle: 0,
+  payloadPositionIndex: 0
+});
 
 /**
  * Gera o conteudo XML de wpmz/waylines.wpml para uma parte de missao.
@@ -209,9 +221,13 @@ export function buildWaylinesWpml(part, config = {}) {
   const distanceM = Number.isFinite(part.distanceM) ? part.distanceM : 0;
   const durationS = Number.isFinite(part.durationS) ? part.durationS : 0;
 
-  let actionGroupId = 0;
-  let shootingActive = false;
-  let activeIntervalS = null;
+  const pitchOf = (wp) => (Number.isFinite(wp.gimbalPitchDeg) ? clampPitch(wp.gimbalPitchDeg) : cfg.gimbalPitchDeg);
+  let nextActionId = 1;
+  const action = (func, params) => {
+    const entry = { id: nextActionId, func, params };
+    nextActionId += 1;
+    return entry;
+  };
 
   const placemarks = waypoints.map((wp, idx) => {
     const lon = Number(wp.lon);
@@ -229,34 +245,25 @@ export function buildWaylinesWpml(part, config = {}) {
           : cfg.altitudeAglM;
 
     const waypointSpeed = Number.isFinite(wp.speedMs) ? wp.speedMs : cfg.flightSpeedMs;
-    const turnMode = wp.turnMode || (cfg.straightenFlightPath
-      ? 'toPointAndStopWithDiscontinuityCurvature'
-      : 'coordinateTurn');
+    const isEdge = idx === 0 || idx === waypoints.length - 1;
+    const isStop = isEdge || (cfg.straightenFlightPath && !isPassThroughWaypoint(wp));
+    const turnMode = !isStop
+      ? 'toPointAndPassWithContinuityCurvature'
+      : cfg.straightenFlightPath
+        ? 'toPointAndStopWithDiscontinuityCurvature'
+        : 'toPointAndStopWithContinuityCurvature';
     const useStraightLine = cfg.straightenFlightPath ? 1 : 0;
 
     const actionBlocks = [];
-    if (cfg.triggerMode === 'wpml') {
-      const isLast = idx === waypoints.length - 1;
-      const wpIntervalS = Number.isFinite(wp.intervalS) ? clampInterval(wp.intervalS) : cfg.intervalS;
-      // Troca de intervalo (ex.: primeira linha da Grade 2) reinicia o disparo com o novo intervalo.
-      // resumeShotStart (retomada no meio da linha): para+reinicia, sem disparo duplo em voo continuo.
-      const intervalChanged = shootingActive
-        && ((wp.role === 'line_start' && wpIntervalS !== activeIntervalS) || wp.resumeShotStart === true);
-      const shouldStart = !isLast && (wp.isMappingStart === true || intervalChanged || (idx === 0 && !shootingActive));
-      const shouldStop = (wp.isMappingEnd === true || isLast || intervalChanged) && shootingActive;
-
-      if (shouldStop) {
-        actionBlocks.push(buildActionGroupXml(actionGroupId, idx, 'stopTimeIntervalShot', cfg.intervalS));
-        actionGroupId += 1;
-        shootingActive = false;
-      }
-
-      if (shouldStart && !shootingActive) {
-        actionBlocks.push(buildActionGroupXml(actionGroupId, idx, 'startTimeIntervalShot', wpIntervalS));
-        actionGroupId += 1;
-        shootingActive = true;
-        activeIntervalS = wpIntervalS;
-      }
+    // Angulo absoluto no primeiro ponto e em toda retomada possivel (inicio de linha ou de bateria).
+    if (idx === 0 || wp.role === 'line_start' || wp.resumeShotStart === true) {
+      actionBlocks.push(buildActionGroupXml(1, idx, idx, [action('gimbalRotate', gimbalRotateParams(pitchOf(wp)))]));
+    }
+    // Em cada perna o gimbal chega ao proximo ponto ja no angulo dele.
+    if (idx < waypoints.length - 1) {
+      actionBlocks.push(buildActionGroupXml(2, idx, idx + 1, [
+        action('gimbalEvenlyRotate', gimbalEvenlyRotateParams(pitchOf(waypoints[idx + 1])))
+      ]));
     }
 
     // fixedPerPoint => smoothTransition (doc DJI WPML common-element): yaw alvo em [-180, 180],
@@ -270,7 +277,6 @@ export function buildWaylinesWpml(part, config = {}) {
           '          <wpml:waypointHeadingMode>followWayline</wpml:waypointHeadingMode>',
           '          <wpml:waypointHeadingAngle>0</wpml:waypointHeadingAngle>'
         ];
-    const pitchDeg = Number.isFinite(wp.gimbalPitchDeg) ? clampPitch(wp.gimbalPitchDeg) : cfg.gimbalPitchDeg;
 
     const lines = [
       '      <Placemark>',
@@ -285,24 +291,24 @@ export function buildWaylinesWpml(part, config = {}) {
       '          <wpml:waypointHeadingPathMode>followBadArc</wpml:waypointHeadingPathMode>',
       '        </wpml:waypointHeadingParam>',
       '        <wpml:waypointTurnParam>',
-      `          <wpml:waypointTurnMode>${escapeXml(turnMode)}</wpml:waypointTurnMode>`,
+      `          <wpml:waypointTurnMode>${turnMode}</wpml:waypointTurnMode>`,
       '          <wpml:waypointTurnDampingDist>0</wpml:waypointTurnDampingDist>',
       '        </wpml:waypointTurnParam>',
       `        <wpml:useStraightLine>${useStraightLine}</wpml:useStraightLine>`,
-      `        <wpml:gimbalPitchAngle>${fmtNum(pitchDeg, 1)}</wpml:gimbalPitchAngle>`
+      ...actionBlocks,
+      '        <wpml:waypointGimbalHeadingParam>',
+      '          <wpml:waypointGimbalPitchAngle>0</wpml:waypointGimbalPitchAngle>',
+      '          <wpml:waypointGimbalYawAngle>0</wpml:waypointGimbalYawAngle>',
+      '        </wpml:waypointGimbalHeadingParam>',
+      '      </Placemark>'
     ];
 
-    if (actionBlocks.length > 0) {
-      lines.push(...actionBlocks);
-    }
-
-    lines.push('      </Placemark>');
     return lines.join('\n');
   });
 
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
-    '<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:wpml="http://www.dji.com/wpmz/1.0.2">',
+    `<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:wpml="${WPML_NAMESPACE}">`,
     '  <Document>',
     buildMissionConfigXml(cfg),
     '    <Folder>',

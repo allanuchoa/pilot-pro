@@ -929,6 +929,58 @@ export function generateCorridor(lineStringGeoJson, options = {}) {
   };
 }
 
+/** Papeis em que o drone passa sem parar; line_start, line_end e pontos sem papel sao paradas. */
+const PASS_THROUGH_ROLES = new Set(['terrain_sample', 'straighten_aux', 'resume_point']);
+
+export function isPassThroughWaypoint(wp) {
+  return PASS_THROUGH_ROLES.has(wp?.role);
+}
+
+/** Desvio de altura (m) tolerado ao descartar amostras de terreno. */
+export const TERRAIN_KEEP_DEVIATION_M = 2;
+
+/**
+ * Reduz a rota ao minimo de waypoints: remove os pontos auxiliares (as pontas de linha ja param e mantem a reta)
+ * e mantem so as amostras de terreno sem as quais a altura desviaria mais de TERRAIN_KEEP_DEVIATION_M.
+ * Arquivos densos travam o controle.
+ * @param {Array<object>} waypoints Rota gerada (com ou sem relevo)
+ * @returns {Array<object>}
+ */
+export function simplifyRouteWaypoints(waypoints) {
+  const route = (waypoints || []).filter((wp) => wp.role !== 'straighten_aux');
+  const height = (wp) => wp.executeHeightM ?? wp.relativeAltM ?? 0;
+  const keep = new Set();
+
+  // Douglas-Peucker sobre a altura entre dois pontos mantidos.
+  const refine = (from, to) => {
+    const spanM = haversineDistanceM(route[from], route[to]) || 1;
+    let worst = -1;
+    let worstDev = TERRAIN_KEEP_DEVIATION_M;
+    for (let k = from + 1; k < to; k += 1) {
+      const t = haversineDistanceM(route[from], route[k]) / spanM;
+      const chord = height(route[from]) + (height(route[to]) - height(route[from])) * t;
+      const dev = Math.abs(height(route[k]) - chord);
+      if (dev > worstDev) {
+        worst = k;
+        worstDev = dev;
+      }
+    }
+    if (worst < 0) return;
+    keep.add(worst);
+    refine(from, worst);
+    refine(worst, to);
+  };
+
+  let last = 0;
+  route.forEach((wp, i) => {
+    if (wp.role === 'terrain_sample' && i !== 0 && i !== route.length - 1) return;
+    keep.add(i);
+    if (i > last) refine(last, i);
+    last = i;
+  });
+  return route.filter((_, i) => keep.has(i));
+}
+
 function validateCoordTuple(lon, lat) {
   return (
     Number.isFinite(lon) &&
